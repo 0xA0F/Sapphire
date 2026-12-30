@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   FileText,
   FileCode2,
-  PenTool,
   X,
   Plus,
   PanelLeft,
@@ -15,6 +14,7 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import type { TabItem, ThemeId, ThemePolarity } from '../types';
+import { CanvasIcon } from './CanvasIcon';
 import { DARK_THEMES, LIGHT_THEMES, type ThemeDefinition } from '../services/themes';
 import { modCombo } from '../utils/platform';
 
@@ -423,7 +423,7 @@ export const TabBar: React.FC<Props> = ({
                 {tab.kind === 'md' ? (
                   <FileCode2 size={13} className="tab-icon" />
                 ) : tab.kind === 'brush' ? (
-                  <PenTool size={13} className="tab-icon" />
+                  <CanvasIcon size={13} className="tab-icon" />
                 ) : (
                   <FileText size={13} className="tab-icon" />
                 )}
@@ -466,7 +466,7 @@ export const TabBar: React.FC<Props> = ({
             title="新建画板笔记"
             onClick={onNewBrushNote}
           >
-            <PenTool size={14} />
+            <CanvasIcon size={15} />
           </button>
         </div>
       </div>

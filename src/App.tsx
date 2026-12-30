@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { FileCode2, FilePlus2, PenTool, FileText, X, ExternalLink } from 'lucide-react';
+import { FileCode2, FilePlus2, FileText, X, ExternalLink } from 'lucide-react';
+import { CanvasIcon } from './components/CanvasIcon';
 import type {
   AppSettings,
   BlogConfig,
@@ -1836,7 +1837,7 @@ export const App: React.FC = () => {
                     {t.kind === 'md' ? (
                       <FileCode2 size={12} />
                     ) : t.kind === 'brush' ? (
-                      <PenTool size={12} />
+                      <CanvasIcon size={12} />
                     ) : (
                       <FileText size={12} />
                     )}
@@ -1956,7 +1957,7 @@ export const App: React.FC = () => {
                         data-role="empty-new-brush-btn"
                         onClick={() => void handleCreateBrushNote('')}
                       >
-                        <PenTool size={16} />
+                        <CanvasIcon size={16} />
                         新建绘图笔记
                       </button>
                     </div>

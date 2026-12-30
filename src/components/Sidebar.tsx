@@ -14,7 +14,6 @@ import {
   FolderTree,
   Globe,
   MoreHorizontal,
-  PenTool,
   PanelLeft,
   Pencil,
   Pin,
@@ -35,6 +34,7 @@ import {
 import type { BlogConfig, Folder, NoteSummary, StorageInfo, SyncStatus } from '../types';
 import type { SettingsTab } from './SettingsModal';
 import { api } from '../services/api';
+import { CanvasIcon } from './CanvasIcon';
 import { renderEmphasisText } from './HighlightText';
 import { modCombo, modShiftCombo } from '../utils/platform';
 
@@ -1172,7 +1172,7 @@ export const Sidebar: React.FC<Props> = ({
             title="新建画板笔记"
             onClick={() => onCreateBrushNote('')}
           >
-            <PenTool size={16} />
+            <CanvasIcon size={16} />
           </button>
           <button
             type="button"
@@ -1691,7 +1691,7 @@ export const Sidebar: React.FC<Props> = ({
                     onCreateBrushNote(f.folder_id);
                   }}
                 >
-                  <PenTool size={14} />
+                  <CanvasIcon size={14} />
                   <span>新建画板笔记</span>
                 </button>
                 <button
@@ -1901,7 +1901,7 @@ export const Sidebar: React.FC<Props> = ({
                   onCreateBrushNote('');
                 }}
               >
-                <PenTool size={14} />
+                <CanvasIcon size={14} />
                 <span>新建画板笔记</span>
               </button>
               <button
