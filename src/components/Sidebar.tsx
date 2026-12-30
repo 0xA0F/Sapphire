@@ -188,11 +188,14 @@ export const Sidebar: React.FC<Props> = ({
   const [ctxMenu, setCtxMenu] = useState<SidebarCtxMenu | null>(null);
   const [syncPopoverOpen, setSyncPopoverOpen] = useState(false);
   const [syncBusy, setSyncBusy] = useState(false);
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const syncPopoverRef = useRef<HTMLDivElement | null>(null);
   const syncBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (!syncPopoverOpen) return;
+    setNowTick(Date.now());
+    const tick = window.setInterval(() => setNowTick(Date.now()), 5000);
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (syncPopoverRef.current?.contains(target) || syncBtnRef.current?.contains(target)) return;
@@ -204,6 +207,7 @@ export const Sidebar: React.FC<Props> = ({
     window.addEventListener('mousedown', onDown);
     window.addEventListener('keydown', onKey);
     return () => {
+      window.clearInterval(tick);
       window.removeEventListener('mousedown', onDown);
       window.removeEventListener('keydown', onKey);
     };
@@ -1379,9 +1383,20 @@ export const Sidebar: React.FC<Props> = ({
           const hasErr = Boolean(syncStatus?.lastError);
           const ms = typeof syncStatus?.latencyMs === 'number' ? syncStatus.latencyMs : null;
           const msTone = ms === null ? '' : ms < 200 ? 'is-fast' : ms < 600 ? 'is-mid' : 'is-slow';
-          const lastTime = syncStatus?.lastSyncAt
-            ? new Date(syncStatus.lastSyncAt).toLocaleTimeString('zh-CN', { hour12: false })
-            : '尚未同步';
+          const lastTimeExact = syncStatus?.lastSyncAt
+            ? new Date(syncStatus.lastSyncAt).toLocaleString('zh-CN', { hour12: false })
+            : '';
+          const lastTime = (() => {
+            if (!syncStatus?.lastSyncAt) return '尚未同步';
+            const diffSec = Math.max(0, Math.floor((nowTick - new Date(syncStatus.lastSyncAt).getTime()) / 1000));
+            if (diffSec < 5) return '刚刚';
+            if (diffSec < 60) return `${diffSec} 秒前`;
+            const diffMin = Math.floor(diffSec / 60);
+            if (diffMin < 60) return `${diffMin} 分钟前`;
+            const diffHr = Math.floor(diffMin / 60);
+            if (diffHr < 24) return `${diffHr} 小时前`;
+            return `${Math.floor(diffHr / 24)} 天前`;
+          })();
           const host = (() => {
             if (!syncStatus?.serverUrl) return '未配置';
             try {
@@ -1429,7 +1444,7 @@ export const Sidebar: React.FC<Props> = ({
                 </div>
                 <div className="sb-sync-pop-row">
                   <span>最近同步</span>
-                  <span className="sb-sync-pop-val">{lastTime}</span>
+                  <span className="sb-sync-pop-val" title={lastTimeExact}>{lastTime}</span>
                 </div>
               </div>
 

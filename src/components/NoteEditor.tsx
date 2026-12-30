@@ -914,6 +914,49 @@ export const NoteEditor: React.FC<Props> = ({
       {/* Slim Bottom Status Bar */}
       <div className="editor-footer">
         <div className="footer-left">
+          {syncStatus?.enabled ? (() => {
+            const ms = typeof syncStatus.latencyMs === 'number' ? syncStatus.latencyMs : null;
+            const msTone = ms === null ? '' : ms < 200 ? 'is-fast' : ms < 600 ? 'is-mid' : 'is-slow';
+            const cls = syncStatus.lastError
+              ? 'is-err'
+              : syncStatus.syncing
+                ? 'is-busy'
+                : syncStatus.pendingPush
+                  ? 'is-pending'
+                  : 'is-ok';
+            const label = syncStatus.lastError
+              ? '云端离线'
+              : syncStatus.syncing
+                ? '云端同步中...'
+                : syncStatus.pendingPush
+                  ? '待推送至云端...'
+                  : '云端已同步';
+            return (
+              <span
+                className={`footer-sync-pill ${cls}`}
+                title={
+                  syncStatus.lastError
+                    ? `云同步异常：${syncStatus.lastError}（本地文件安全）`
+                    : syncStatus.lastSyncAt
+                      ? `上次同步：${new Date(syncStatus.lastSyncAt).toLocaleTimeString('zh-CN', { hour12: false })}`
+                      : undefined
+                }
+              >
+                <span className="footer-sync-dot" />
+                <span>{label}</span>
+                {ms !== null && !syncStatus.lastError && !syncStatus.syncing && (
+                  <span className={`footer-sync-ms ${msTone}`}>{ms} ms</span>
+                )}
+              </span>
+            );
+          })() : (
+            <span className="footer-sync-pill is-off">
+              <span className="footer-sync-dot" />
+              <span>仅本地存储</span>
+            </span>
+          )}
+        </div>
+        <div className="footer-right">
           <span className={`save-badge is-${saveState}`}>
             {saveState === 'saved' && (
               <>
@@ -935,70 +978,30 @@ export const NoteEditor: React.FC<Props> = ({
               </>
             )}
           </span>
-          {syncStatus?.enabled && (() => {
-            const ms = typeof syncStatus.latencyMs === 'number' ? syncStatus.latencyMs : null;
-            const msTone = ms === null ? '' : ms < 200 ? 'is-fast' : ms < 600 ? 'is-mid' : 'is-slow';
-            const cls = syncStatus.lastError
-              ? 'is-err'
-              : syncStatus.syncing
-                ? 'is-busy'
-                : syncStatus.pendingPush
-                  ? 'is-pending'
-                  : 'is-ok';
-            const label = syncStatus.lastError
-              ? '云端离线'
-              : syncStatus.syncing
-                ? '云端同步中...'
-                : syncStatus.pendingPush
-                  ? '待推送至云端...'
-                  : '云端已同步';
-            return (
-              <>
-                <span className="footer-sep">·</span>
-                <button
-                  type="button"
-                  className={`footer-sync-pill ${cls}`}
-                  title={
-                    syncStatus.lastError
-                      ? `云同步异常：${syncStatus.lastError}（本地文件完全安全，点击查看设置）`
-                      : `点击打开云同步设置${syncStatus.lastSyncAt ? ` · 上次同步 ${new Date(syncStatus.lastSyncAt).toLocaleTimeString('zh-CN', { hour12: false })}` : ''}`
-                  }
-                  onClick={() => onOpenSyncSettings?.()}
-                >
-                  <span className="footer-sync-dot" />
-                  <span>{label}</span>
-                  {ms !== null && !syncStatus.lastError && !syncStatus.syncing && (
-                    <span className={`footer-sync-ms ${msTone}`}>{ms} ms</span>
-                  )}
-                </button>
-              </>
-            );
-          })()}
-          <span className="footer-sep">·</span>
-          <span>字数：{wordCount}</span>
-        </div>
-        <div className="img-size-toggle" title="全局图片显示尺寸（三档记忆）">
-          <button
-            type="button"
-            className={imageSize === 'small' ? 'active' : ''}
-            onClick={() => onImageSizeChange('small')}
-          >
-            小图
-          </button>
-          <button
-            type="button"
-            className={imageSize === 'medium' ? 'active' : ''}
-            onClick={() => onImageSizeChange('medium')}
-          >
-            适中
-          </button>
-          <button
-            type="button"
-            className={imageSize === 'large' ? 'active' : ''}
-            onClick={() => onImageSizeChange('large')}
-          >
-            大图
-          </button>
+          <div className="img-size-toggle" title="全局图片显示尺寸（三档记忆）">
+            <button
+              type="button"
+              className={imageSize === 'small' ? 'active' : ''}
+              onClick={() => onImageSizeChange('small')}
+            >
+              小图
+            </button>
+            <button
+              type="button"
+              className={imageSize === 'medium' ? 'active' : ''}
+              onClick={() => onImageSizeChange('medium')}
+            >
+              适中
+            </button>
+            <button
+              type="button"
+              className={imageSize === 'large' ? 'active' : ''}
+              onClick={() => onImageSizeChange('large')}
+            >
+              大图
+            </button>
+          </div>
+          <span className="footer-word-count">字数：{wordCount}</span>
         </div>
       </div>
     </div>
