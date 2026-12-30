@@ -88,17 +88,20 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   listBlogCategories: () => request<BlogCategory[]>('/api/blog/categories'),
-  listBlogPosts: (params?: { status?: string; q?: string }) => {
+  listBlogPosts: (params?: { type?: 'post' | 'shuoshuo'; status?: string; q?: string }) => {
     const sp = new URLSearchParams();
+    if (params?.type) sp.set('type', params.type);
     if (params?.status) sp.set('status', params.status);
     if (params?.q) sp.set('q', params.q);
     const qs = sp.toString();
     return request<BlogPost[]>(`/api/blog/posts${qs ? `?${qs}` : ''}`);
   },
-  getBlogPost: (postId: number) => request<BlogPost>(`/api/blog/posts/${postId}`),
+  getBlogPost: (postId: number, type: 'post' | 'shuoshuo' = 'post') =>
+    request<BlogPost>(`/api/blog/posts/${postId}?type=${type}`),
   saveBlogPost: (payload: {
     id?: number;
-    title: string;
+    type?: 'post' | 'shuoshuo';
+    title?: string;
     content: string;
     status: 'publish' | 'draft';
     categories?: number[];
@@ -108,8 +111,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  deleteBlogPost: (postId: number) =>
-    request<{ ok: boolean }>(`/api/blog/posts/${postId}`, { method: 'DELETE' }),
+  deleteBlogPost: (postId: number, type: 'post' | 'shuoshuo' = 'post') =>
+    request<{ ok: boolean }>(`/api/blog/posts/${postId}?type=${type}`, { method: 'DELETE' }),
   uploadBlogMedia: (dataUrl: string, fileName = 'image.png') =>
     request<{ id: number; url: string }>('/api/blog/media', {
       method: 'POST',

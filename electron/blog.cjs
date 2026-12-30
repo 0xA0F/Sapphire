@@ -71,19 +71,32 @@ function wpRequest({ url, method = 'GET', headers = {}, body = null, timeoutMs =
   });
 }
 
-function formatPost(p) {
+function stripHtml(html) {
+  return decodeEntities(String(html || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')).trim();
+}
+
+function formatPost(p, postType = 'post') {
+  const content = p.content?.raw ?? p.content?.rendered ?? '';
+  const excerpt = stripHtml(p.excerpt?.raw ?? p.excerpt?.rendered ?? '');
+  const preview = excerpt || stripHtml(content).slice(0, 100);
   return {
     id: p.id,
+    postType,
     title: decodeEntities(p.title?.raw ?? p.title?.rendered ?? ''),
+    preview,
     status: p.status || 'draft',
     date: p.date || '',
     modified: p.modified || '',
     link: p.link || '',
     slug: p.slug || '',
-    excerpt: decodeEntities(String(p.excerpt?.raw ?? p.excerpt?.rendered ?? '').replace(/<[^>]+>/g, '')).trim(),
-    content: p.content?.raw ?? p.content?.rendered ?? '',
+    excerpt,
+    content,
     categories: Array.isArray(p.categories) ? p.categories : [],
   };
+}
+
+function endpointForType(postType) {
+  return postType === 'shuoshuo' ? 'shuoshuo' : 'posts';
 }
 
 class BlogManager {
@@ -201,9 +214,10 @@ class BlogManager {
     return arr.map((c) => ({ id: c.id, name: decodeEntities(c.name), count: c.count || 0 }));
   }
 
-  async listPosts({ status = 'any', search = '', perPage = 100 } = {}) {
+  async listPosts({ type = 'post', status = 'any', search = '', perPage = 100 } = {}) {
     const cfg = this.getConfig();
     const headers = this.authHeaders(cfg);
+    const ep = endpointForType(type);
     const size = Math.min(100, Math.max(1, Number(perPage) || 100));
     const all = [];
     let page = 1;
@@ -216,12 +230,12 @@ class BlogManager {
       sp.set('status', status || 'any');
       if (search) sp.set('search', search);
       const res = await wpRequest({
-        url: `${cfg.siteUrl}/wp-json/wp/v2/posts?${sp.toString()}`,
+        url: `${cfg.siteUrl}/wp-json/wp/v2/${ep}?${sp.toString()}`,
         headers,
       });
-      if (res.status !== 200) throw new Error(`拉取文章失败 (HTTP ${res.status})`);
+      if (res.status !== 200) throw new Error(`拉取列表失败 (HTTP ${res.status})`);
       const arr = JSON.parse(res.body.toString('utf8'));
-      if (Array.isArray(arr)) all.push(...arr.map(formatPost));
+      if (Array.isArray(arr)) all.push(...arr.map((p) => formatPost(p, type === 'shuoshuo' ? 'shuoshuo' : 'post')));
       const tp = Number(res.headers['x-wp-totalpages'] || 1);
       if (Number.isFinite(tp) && tp > totalPages) totalPages = tp;
       if (!Array.isArray(arr) || arr.length < size) break;
@@ -230,19 +244,21 @@ class BlogManager {
     return all;
   }
 
-  async getPost(postId) {
+  async getPost(postId, type = 'post') {
     const cfg = this.getConfig();
+    const ep = endpointForType(type);
     const res = await wpRequest({
-      url: `${cfg.siteUrl}/wp-json/wp/v2/posts/${encodeURIComponent(postId)}?context=edit`,
+      url: `${cfg.siteUrl}/wp-json/wp/v2/${ep}/${encodeURIComponent(postId)}?context=edit`,
       headers: this.authHeaders(cfg),
     });
-    if (res.status === 404) throw new Error('文章不存在');
-    if (res.status !== 200) throw new Error(`获取文章失败 (HTTP ${res.status})`);
-    return formatPost(JSON.parse(res.body.toString('utf8')));
+    if (res.status === 404) throw new Error('内容不存在');
+    if (res.status !== 200) throw new Error(`获取内容失败 (HTTP ${res.status})`);
+    return formatPost(JSON.parse(res.body.toString('utf8')), type === 'shuoshuo' ? 'shuoshuo' : 'post');
   }
 
-  async savePost({ id, title, content, status, categories, excerpt }) {
+  async savePost({ id, type = 'post', title, content, status, categories, excerpt }) {
     const cfg = this.getConfig();
+    const ep = endpointForType(type);
     const payload = {};
     if (title !== undefined) payload.title = String(title);
     if (content !== undefined) payload.content = String(content);
@@ -252,8 +268,8 @@ class BlogManager {
 
     const isUpdate = Boolean(id);
     const url = isUpdate
-      ? `${cfg.siteUrl}/wp-json/wp/v2/posts/${encodeURIComponent(id)}`
-      : `${cfg.siteUrl}/wp-json/wp/v2/posts`;
+      ? `${cfg.siteUrl}/wp-json/wp/v2/${ep}/${encodeURIComponent(id)}`
+      : `${cfg.siteUrl}/wp-json/wp/v2/${ep}`;
     const body = Buffer.from(JSON.stringify(payload), 'utf8');
     const res = await wpRequest({
       url,
@@ -263,7 +279,7 @@ class BlogManager {
       timeoutMs: 30000,
     });
     if (res.status !== 200 && res.status !== 201) {
-      let msg = `保存文章失败 (HTTP ${res.status})`;
+      let msg = `保存失败 (HTTP ${res.status})`;
       try {
         const j = JSON.parse(res.body.toString('utf8'));
         if (j.message) msg = j.message;
@@ -272,13 +288,14 @@ class BlogManager {
       }
       throw new Error(msg);
     }
-    return formatPost(JSON.parse(res.body.toString('utf8')));
+    return formatPost(JSON.parse(res.body.toString('utf8')), type === 'shuoshuo' ? 'shuoshuo' : 'post');
   }
 
-  async deletePost(postId) {
+  async deletePost(postId, type = 'post') {
     const cfg = this.getConfig();
+    const ep = endpointForType(type);
     const res = await wpRequest({
-      url: `${cfg.siteUrl}/wp-json/wp/v2/posts/${encodeURIComponent(postId)}`,
+      url: `${cfg.siteUrl}/wp-json/wp/v2/${ep}/${encodeURIComponent(postId)}`,
       method: 'DELETE',
       headers: this.authHeaders(cfg),
     });

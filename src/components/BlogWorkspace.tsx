@@ -23,6 +23,9 @@ import {
   List,
   ListOrdered,
   Loader2,
+  MessageSquare,
+  MessageSquarePlus,
+  Pencil,
   Plus,
   Quote,
   RefreshCw,
@@ -30,6 +33,7 @@ import {
   Send,
   Settings,
   Trash2,
+  X,
 } from 'lucide-react';
 import type { BlogCategory, BlogConfig, BlogPost, StorageInfo } from '../types';
 import { api, fileToDataUrl } from '../services/api';
@@ -59,18 +63,56 @@ function formatShortDate(iso: string): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
+function formatFeedDate(iso: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(0, 16);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function htmlToPlainLines(html: string): string {
+  return String(html || '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/p>\s*<p[^>]*>/gi, '\n\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#039;|&#39;|&apos;/g, "'")
+    .trim();
+}
+
+function plainToHtml(text: string): string {
+  const escaped = text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  const paras = escaped.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
+  if (paras.length === 0) return '';
+  return paras.map((p) => `<p>${p.replace(/\n/g, '<br>')}</p>`).join('\n');
+}
+
 // Module-level session cache so switching Notebook <-> Blog is instant (zero repeated re-fetching)
 const blogMemoryCache: {
   siteUrl: string;
   posts: BlogPost[];
+  shuoshuos: BlogPost[];
   categories: BlogCategory[];
   loaded: boolean;
 } = {
   siteUrl: '',
   posts: [],
+  shuoshuos: [],
   categories: [],
   loaded: false,
 };
+
+type ActiveView =
+  | { kind: 'welcome' }
+  | { kind: 'post'; id: number | 'new' }
+  | { kind: 'shuoshuo' };
 
 export const BlogWorkspace: React.FC<Props> = ({
   sidebarWidth,
@@ -83,12 +125,14 @@ export const BlogWorkspace: React.FC<Props> = ({
 }) => {
   const cacheValid = blogMemoryCache.loaded && blogMemoryCache.siteUrl === blogConfig.siteUrl;
   const [posts, setPosts] = useState<BlogPost[]>(() => (cacheValid ? blogMemoryCache.posts : []));
+  const [shuoshuos, setShuoshuos] = useState<BlogPost[]>(() => (cacheValid ? blogMemoryCache.shuoshuos : []));
   const [categories, setCategories] = useState<BlogCategory[]>(() => (cacheValid ? blogMemoryCache.categories : []));
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [filterStatus, setFilterStatus] = useState<'any' | 'publish' | 'draft'>('any');
   const [query, setQuery] = useState('');
-  const [activeId, setActiveId] = useState<number | 'new' | null>(null);
+  const [activeView, setActiveView] = useState<ActiveView>({ kind: 'welcome' });
+
   const [expandedCats, setExpandedCats] = useState<Set<string>>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('sapphire_blog_expanded_cats') || '[]');
@@ -98,6 +142,32 @@ export const BlogWorkspace: React.FC<Props> = ({
     }
     return new Set();
   });
+
+  // Post editor state
+  const [title, setTitle] = useState('');
+  const [selectedCats, setSelectedCats] = useState<number[]>([]);
+  const [status, setStatus] = useState<'draft' | 'publish'>('draft');
+  const [postLink, setPostLink] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [dirty, setDirty] = useState(false);
+
+  // Shuoshuo X-style composer state
+  const [ssEditId, setSsEditId] = useState<number | null>(null);
+  const [ssText, setSsText] = useState('');
+  const [ssImages, setSsImages] = useState<{ url: string; name: string }[]>([]);
+  const [ssUploading, setSsUploading] = useState(false);
+  const [ssSaving, setSsSaving] = useState(false);
+  const ssFileInputRef = useRef<HTMLInputElement | null>(null);
+  const ssTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  // Bottom-left Obsidian-style switcher state
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [newVaultOpen, setNewVaultOpen] = useState(false);
+  const [newVaultName, setNewVaultName] = useState('');
+  const switcherRef = useRef<HTMLDivElement | null>(null);
+  const switcherBtnRef = useRef<HTMLButtonElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const loadingContentRef = useRef(false);
 
   const persistExpanded = (next: Set<string>) => {
     setExpandedCats(next);
@@ -114,21 +184,6 @@ export const BlogWorkspace: React.FC<Props> = ({
     else next.add(key);
     persistExpanded(next);
   };
-
-  const [title, setTitle] = useState('');
-  const [selectedCats, setSelectedCats] = useState<number[]>([]);
-  const [status, setStatus] = useState<'draft' | 'publish'>('draft');
-  const [postLink, setPostLink] = useState('');
-  const [saving, setSaving] = useState(false);
-  const [dirty, setDirty] = useState(false);
-
-  const [switcherOpen, setSwitcherOpen] = useState(false);
-  const [newVaultOpen, setNewVaultOpen] = useState(false);
-  const [newVaultName, setNewVaultName] = useState('');
-  const switcherRef = useRef<HTMLDivElement | null>(null);
-  const switcherBtnRef = useRef<HTMLButtonElement | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const loadingContentRef = useRef(false);
 
   const editor = useEditor({
     extensions: [
@@ -182,35 +237,39 @@ export const BlogWorkspace: React.FC<Props> = ({
     [editor, onToast]
   );
 
-  const loadPosts = useCallback(async (force = false) => {
+  const loadAll = useCallback(async (force = false) => {
     if (!force && blogMemoryCache.loaded && blogMemoryCache.siteUrl === blogConfig.siteUrl) {
       setPosts(blogMemoryCache.posts);
+      setShuoshuos(blogMemoryCache.shuoshuos);
       setCategories(blogMemoryCache.categories);
       return;
     }
     setLoading(true);
     setError(null);
     try {
-      const [pList, cList] = await Promise.all([
-        api.listBlogPosts({ status: 'any' }),
+      const [pList, sList, cList] = await Promise.all([
+        api.listBlogPosts({ type: 'post', status: 'any' }),
+        api.listBlogPosts({ type: 'shuoshuo', status: 'any' }).catch(() => [] as BlogPost[]),
         api.listBlogCategories().catch(() => [] as BlogCategory[]),
       ]);
       blogMemoryCache.siteUrl = blogConfig.siteUrl;
       blogMemoryCache.posts = pList;
+      blogMemoryCache.shuoshuos = sList;
       blogMemoryCache.categories = cList;
       blogMemoryCache.loaded = true;
       setPosts(pList);
+      setShuoshuos(sList);
       setCategories(cList);
     } catch (err: any) {
-      setError(err?.message || '拉取博客文章失败');
+      setError(err?.message || '拉取博客内容失败');
     } finally {
       setLoading(false);
     }
   }, [blogConfig.siteUrl]);
 
   useEffect(() => {
-    void loadPosts(false);
-  }, [loadPosts]);
+    void loadAll(false);
+  }, [loadAll]);
 
   useEffect(() => {
     if (!switcherOpen) return;
@@ -236,7 +295,7 @@ export const BlogWorkspace: React.FC<Props> = ({
 
   const openPost = useCallback(
     (p: BlogPost) => {
-      setActiveId(p.id);
+      setActiveView({ kind: 'post', id: p.id });
       setTitle(p.title);
       setStatus(p.status === 'publish' ? 'publish' : 'draft');
       setSelectedCats(p.categories || []);
@@ -250,7 +309,7 @@ export const BlogWorkspace: React.FC<Props> = ({
   );
 
   const startNewPost = useCallback(() => {
-    setActiveId('new');
+    setActiveView({ kind: 'post', id: 'new' });
     setTitle('');
     setStatus('draft');
     setSelectedCats([]);
@@ -261,22 +320,43 @@ export const BlogWorkspace: React.FC<Props> = ({
     setDirty(false);
   }, [editor]);
 
-  const handleSave = useCallback(
+  const openShuoshuoFeed = useCallback((editTarget?: BlogPost) => {
+    setActiveView({ kind: 'shuoshuo' });
+    if (editTarget) {
+      setSsEditId(editTarget.id);
+      const imgs: { url: string; name: string }[] = [];
+      const imgRe = /<img[^>]+src=["']([^"']+)["'][^>]*>/gi;
+      let m: RegExpExecArray | null;
+      while ((m = imgRe.exec(editTarget.content || '')) !== null) {
+        imgs.push({ url: m[1], name: 'image' });
+      }
+      setSsImages(imgs);
+      setSsText(htmlToPlainLines(editTarget.content || ''));
+    } else {
+      setSsEditId(null);
+      setSsText('');
+      setSsImages([]);
+    }
+    window.setTimeout(() => ssTextareaRef.current?.focus(), 60);
+  }, []);
+
+  const handleSavePost = useCallback(
     async (targetStatus?: 'draft' | 'publish') => {
-      if (!editor) return;
+      if (!editor || activeView.kind !== 'post') return;
       const finalTitle = title.trim() || '未命名文章';
       const finalStatus = targetStatus ?? status;
       setSaving(true);
       try {
         const html = editor.getHTML();
         const saved = await api.saveBlogPost({
-          id: activeId && activeId !== 'new' ? activeId : undefined,
+          id: activeView.id !== 'new' ? activeView.id : undefined,
+          type: 'post',
           title: finalTitle,
           content: html,
           status: finalStatus,
           categories: selectedCats,
         });
-        setActiveId(saved.id);
+        setActiveView({ kind: 'post', id: saved.id });
         setTitle(saved.title);
         setStatus(saved.status === 'publish' ? 'publish' : 'draft');
         setPostLink(saved.link || '');
@@ -284,14 +364,12 @@ export const BlogWorkspace: React.FC<Props> = ({
         setPosts((prev) => {
           const exists = prev.some((p) => p.id === saved.id);
           const next = exists ? prev.map((p) => (p.id === saved.id ? saved : p)) : [saved, ...prev];
-          if (blogMemoryCache.siteUrl === blogConfig.siteUrl) {
-            blogMemoryCache.posts = next;
-          }
+          if (blogMemoryCache.siteUrl === blogConfig.siteUrl) blogMemoryCache.posts = next;
           return next;
         });
         onToast(
           finalStatus === 'publish'
-            ? activeId === 'new'
+            ? activeView.id === 'new'
               ? '已发布到博客'
               : '已更新博客文章'
             : '已保存为博客草稿'
@@ -302,22 +380,20 @@ export const BlogWorkspace: React.FC<Props> = ({
         setSaving(false);
       }
     },
-    [activeId, editor, onToast, selectedCats, status, title]
+    [activeView, blogConfig.siteUrl, editor, onToast, selectedCats, status, title]
   );
 
-  const handleDelete = useCallback(async () => {
-    if (!activeId || activeId === 'new') return;
+  const handleDeletePost = useCallback(async () => {
+    if (activeView.kind !== 'post' || activeView.id === 'new') return;
     if (!window.confirm(`确定将「${title || '此文章'}」移入博客回收站吗？`)) return;
     try {
-      await api.deleteBlogPost(activeId);
+      await api.deleteBlogPost(activeView.id, 'post');
       setPosts((prev) => {
-        const next = prev.filter((p) => p.id !== activeId);
-        if (blogMemoryCache.siteUrl === blogConfig.siteUrl) {
-          blogMemoryCache.posts = next;
-        }
+        const next = prev.filter((p) => p.id !== activeView.id);
+        if (blogMemoryCache.siteUrl === blogConfig.siteUrl) blogMemoryCache.posts = next;
         return next;
       });
-      setActiveId(null);
+      setActiveView({ kind: 'welcome' });
       setTitle('');
       setPostLink('');
       loadingContentRef.current = true;
@@ -328,7 +404,80 @@ export const BlogWorkspace: React.FC<Props> = ({
     } catch (err: any) {
       onToast(`删除失败：${err?.message || '未知错误'}`);
     }
-  }, [activeId, editor, onToast, title]);
+  }, [activeView, blogConfig.siteUrl, editor, onToast, title]);
+
+  const handleUploadSsImages = async (files: File[]) => {
+    setSsUploading(true);
+    try {
+      for (const f of files) {
+        const dataUrl = await fileToDataUrl(f);
+        const up = await api.uploadBlogMedia(dataUrl, f.name || 'shuoshuo.png');
+        setSsImages((prev) => [...prev, { url: up.url, name: f.name || 'image' }]);
+      }
+    } catch (err: any) {
+      onToast(`配图上传失败：${err?.message || '未知错误'}`);
+    } finally {
+      setSsUploading(false);
+    }
+  };
+
+  const handlePublishShuoshuo = async (ssStatus: 'publish' | 'draft' = 'publish') => {
+    const trimmed = ssText.trim();
+    if (!trimmed && ssImages.length === 0) {
+      onToast('说点什么再发吧');
+      return;
+    }
+    setSsSaving(true);
+    try {
+      let html = plainToHtml(trimmed);
+      for (const img of ssImages) {
+        html += `\n<p><img src="${img.url}" alt="" /></p>`;
+      }
+      const notesCat = categories.find((c) => c.name.toLowerCase() === 'notes');
+      const saved = await api.saveBlogPost({
+        id: ssEditId ?? undefined,
+        type: 'shuoshuo',
+        title: '',
+        content: html.trim(),
+        status: ssStatus,
+        categories: notesCat ? [notesCat.id] : undefined,
+      });
+      setShuoshuos((prev) => {
+        const exists = prev.some((x) => x.id === saved.id);
+        const next = exists ? prev.map((x) => (x.id === saved.id ? saved : x)) : [saved, ...prev];
+        if (blogMemoryCache.siteUrl === blogConfig.siteUrl) blogMemoryCache.shuoshuos = next;
+        return next;
+      });
+      setSsEditId(null);
+      setSsText('');
+      setSsImages([]);
+      onToast(ssEditId ? '说说已更新' : ssStatus === 'publish' ? '说说已发布' : '说说已存为草稿');
+    } catch (err: any) {
+      onToast(`发布说说失败：${err?.message || '未知错误'}`);
+    } finally {
+      setSsSaving(false);
+    }
+  };
+
+  const handleDeleteShuoshuo = async (item: BlogPost) => {
+    if (!window.confirm('确定将这条说说移入回收站吗？')) return;
+    try {
+      await api.deleteBlogPost(item.id, 'shuoshuo');
+      setShuoshuos((prev) => {
+        const next = prev.filter((x) => x.id !== item.id);
+        if (blogMemoryCache.siteUrl === blogConfig.siteUrl) blogMemoryCache.shuoshuos = next;
+        return next;
+      });
+      if (ssEditId === item.id) {
+        setSsEditId(null);
+        setSsText('');
+        setSsImages([]);
+      }
+      onToast('说说已移入回收站');
+    } catch (err: any) {
+      onToast(`删除失败：${err?.message || '未知错误'}`);
+    }
+  };
 
   const filteredPosts = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -340,6 +489,16 @@ export const BlogWorkspace: React.FC<Props> = ({
     });
   }, [filterStatus, posts, query]);
 
+  const filteredShuoshuos = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return shuoshuos.filter((s) => {
+      if (filterStatus === 'publish' && s.status !== 'publish') return false;
+      if (filterStatus === 'draft' && s.status !== 'draft') return false;
+      if (q && !(s.preview || '').toLowerCase().includes(q) && !s.title.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [filterStatus, shuoshuos, query]);
+
   const catMap = useMemo(() => {
     const m = new Map<number, string>();
     for (const c of categories) m.set(c.id, c.name);
@@ -349,7 +508,6 @@ export const BlogWorkspace: React.FC<Props> = ({
   const categoryGroups = useMemo(() => {
     const groups: { key: string; name: string; isDraft?: boolean; posts: BlogPost[] }[] = [];
     const byKey = new Map<string, BlogPost[]>();
-
     for (const p of filteredPosts) {
       if (p.status === 'draft' && filterStatus === 'any') {
         const k = '__drafts__';
@@ -362,7 +520,6 @@ export const BlogWorkspace: React.FC<Props> = ({
       if (!byKey.has(k)) byKey.set(k, []);
       byKey.get(k)!.push(p);
     }
-
     if (byKey.has('__drafts__')) {
       groups.push({ key: '__drafts__', name: '草稿箱', isDraft: true, posts: byKey.get('__drafts__')! });
     }
@@ -383,11 +540,8 @@ export const BlogWorkspace: React.FC<Props> = ({
     categoryGroups.length > 0 && categoryGroups.every((g) => expandedCats.has(g.key));
 
   const toggleAllCats = () => {
-    if (allExpanded) {
-      persistExpanded(new Set());
-    } else {
-      persistExpanded(new Set(categoryGroups.map((g) => g.key)));
-    }
+    if (allExpanded) persistExpanded(new Set());
+    else persistExpanded(new Set(categoryGroups.map((g) => g.key)));
   };
 
   const toggleCat = (id: number) => {
@@ -411,6 +565,14 @@ export const BlogWorkspace: React.FC<Props> = ({
           <button
             type="button"
             className="blog-icon-btn"
+            title="发说说（X 式短动态）"
+            onClick={() => openShuoshuoFeed()}
+          >
+            <MessageSquarePlus size={14} />
+          </button>
+          <button
+            type="button"
+            className="blog-icon-btn"
             title="新建文章"
             onClick={startNewPost}
           >
@@ -421,7 +583,7 @@ export const BlogWorkspace: React.FC<Props> = ({
             className="blog-icon-btn"
             title="刷新博客列表"
             disabled={loading}
-            onClick={() => void loadPosts(true)}
+            onClick={() => void loadAll(true)}
           >
             <RefreshCw size={14} className={loading ? 'spin' : ''} />
           </button>
@@ -440,7 +602,7 @@ export const BlogWorkspace: React.FC<Props> = ({
             <Search size={13} />
             <input
               type="text"
-              placeholder="搜索文章…"
+              placeholder="搜索文章或说说…"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -458,7 +620,7 @@ export const BlogWorkspace: React.FC<Props> = ({
                   className={`blog-pill${filterStatus === st ? ' active' : ''}`}
                   onClick={() => setFilterStatus(st)}
                 >
-                  {st === 'any' ? `全部 ${count}` : st === 'publish' ? `已发布 ${count}` : `草稿 ${count}`}
+                  {st === 'any' ? `文章 ${count}` : st === 'publish' ? `已发 ${count}` : `草稿 ${count}`}
                 </button>
               );
             })}
@@ -474,12 +636,31 @@ export const BlogWorkspace: React.FC<Props> = ({
               </button>
             </div>
           )}
-          {!error && loading && posts.length === 0 && (
+          {!error && loading && posts.length === 0 && shuoshuos.length === 0 && (
             <div className="blog-empty-hint">
               <Loader2 size={16} className="spin" />
-              <span>正在拉取文章…</span>
+              <span>正在拉取博客内容…</span>
             </div>
           )}
+
+          {/* Dedicated X-style Shuoshuo entry */}
+          {!error && (
+            <button
+              type="button"
+              className={`blog-cat-head blog-ss-nav${activeView.kind === 'shuoshuo' ? ' is-ss-active' : ''}`}
+              data-role="blog-shuoshuo-btn"
+              onClick={() => openShuoshuoFeed()}
+            >
+              <span className="blog-cat-chev">
+                <MessageSquare size={12} />
+              </span>
+              <span className="blog-cat-name">说说</span>
+              <span className="blog-cat-count">{filteredShuoshuos.length}</span>
+            </button>
+          )}
+
+          <div className="blog-tree-divider" />
+
           {!error && !loading && filteredPosts.length === 0 && (
             <div className="blog-empty-hint">暂无匹配文章</div>
           )}
@@ -488,7 +669,7 @@ export const BlogWorkspace: React.FC<Props> = ({
               <button
                 key={p.id}
                 type="button"
-                className={`blog-post-row${activeId === p.id ? ' active' : ''}`}
+                className={`blog-post-row${activeView.kind === 'post' && activeView.id === p.id ? ' active' : ''}`}
                 onClick={() => openPost(p)}
               >
                 <div className="blog-post-row-title">{p.title || '无标题'}</div>
@@ -527,7 +708,7 @@ export const BlogWorkspace: React.FC<Props> = ({
                         <button
                           key={p.id}
                           type="button"
-                          className={`blog-post-row is-nested${activeId === p.id ? ' active' : ''}`}
+                          className={`blog-post-row is-nested${activeView.kind === 'post' && activeView.id === p.id ? ' active' : ''}`}
                           title={p.title || '无标题'}
                           onClick={() => openPost(p)}
                         >
@@ -637,7 +818,7 @@ export const BlogWorkspace: React.FC<Props> = ({
                 }}
               >
                 <span className="vault-sw-check" />
-                <span className="vault-sw-label">管理笔记本…</span>
+                <span className="vault-sw-label">管理储存库…</span>
               </button>
             </div>
           )}
@@ -645,17 +826,209 @@ export const BlogWorkspace: React.FC<Props> = ({
       </aside>
 
       <main className="main-area blog-main">
-        {!activeId ? (
+        {activeView.kind === 'welcome' && (
           <div className="blog-welcome">
             <Globe size={32} />
             <h2>{blogConfig.siteName || '我的博客'}</h2>
-            <p>选择左侧一篇文章进行编辑，或点击新建直接写博客并发布到 WordPress。</p>
-            <button type="button" className="btn-primary" onClick={startNewPost}>
-              <Plus size={14} />
-              新建文章
-            </button>
+            <p>随时发一条 X 式短「说说」，或在左侧展开分类编辑、发布博客长文。</p>
+            <div className="blog-welcome-btns">
+              <button type="button" className="btn-primary" onClick={() => openShuoshuoFeed()}>
+                <MessageSquarePlus size={14} />
+                发说说
+              </button>
+              <button type="button" className="btn-secondary" onClick={startNewPost}>
+                <Plus size={14} />
+                写长文
+              </button>
+            </div>
           </div>
-        ) : (
+        )}
+
+        {activeView.kind === 'shuoshuo' && (
+          <div className="ss-shell">
+            <div className="ss-topbar">
+              <div className="ss-topbar-title">
+                <MessageSquare size={15} />
+                <span>说说</span>
+                <span className="ss-topbar-sub">{shuoshuos.length} 条动态</span>
+              </div>
+              <button
+                type="button"
+                className="blog-icon-btn"
+                title="刷新说说"
+                disabled={loading}
+                onClick={() => void loadAll(true)}
+              >
+                <RefreshCw size={14} className={loading ? 'spin' : ''} />
+              </button>
+            </div>
+
+            <div className="ss-scroll">
+              <div className="ss-inner">
+                <div className="ss-composer">
+                  {ssEditId && (
+                    <div className="ss-editing-bar">
+                      <span>正在编辑说说 #{ssEditId}</span>
+                      <button
+                        type="button"
+                        className="ss-cancel-edit"
+                        onClick={() => {
+                          setSsEditId(null);
+                          setSsText('');
+                          setSsImages([]);
+                        }}
+                      >
+                        <X size={12} /> 取消
+                      </button>
+                    </div>
+                  )}
+                  <textarea
+                    ref={ssTextareaRef}
+                    className="ss-textarea"
+                    rows={4}
+                    placeholder="此刻在想什么？支持直接粘贴截图，⌘+Enter 立即发布…"
+                    value={ssText}
+                    onChange={(e) => setSsText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                        e.preventDefault();
+                        void handlePublishShuoshuo('publish');
+                      }
+                    }}
+                    onPaste={(e) => {
+                      const items = e.clipboardData?.items;
+                      if (!items) return;
+                      const files: File[] = [];
+                      for (const item of Array.from(items)) {
+                        if (item.type.startsWith('image/')) {
+                          const f = item.getAsFile();
+                          if (f) files.push(f);
+                        }
+                      }
+                      if (files.length > 0) {
+                        e.preventDefault();
+                        void handleUploadSsImages(files);
+                      }
+                    }}
+                  />
+                  {ssImages.length > 0 && (
+                    <div className="ss-preview-imgs">
+                      {ssImages.map((img, i) => (
+                        <div key={`${img.url}-${i}`} className="ss-preview-thumb">
+                          <img src={img.url} alt="" />
+                          <button
+                            type="button"
+                            className="ss-preview-del"
+                            onClick={() => setSsImages((prev) => prev.filter((_, idx) => idx !== i))}
+                          >
+                            <X size={11} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="ss-composer-foot">
+                    <div className="ss-composer-tools">
+                      <button
+                        type="button"
+                        className="blog-icon-btn"
+                        title="添加图片"
+                        disabled={ssUploading}
+                        onClick={() => ssFileInputRef.current?.click()}
+                      >
+                        {ssUploading ? <Loader2 size={14} className="spin" /> : <ImagePlus size={15} />}
+                      </button>
+                      <span className="ss-char-count">{ssText.length} 字</span>
+                      <input
+                        ref={ssFileInputRef}
+                        type="file"
+                        accept="image/*"
+                        multiple
+                        hidden
+                        onChange={(e) => {
+                          const files = e.target.files ? Array.from(e.target.files) : [];
+                          if (files.length) void handleUploadSsImages(files);
+                          e.target.value = '';
+                        }}
+                      />
+                    </div>
+                    <div className="ss-composer-btns">
+                      <button
+                        type="button"
+                        className="btn-secondary blog-act-btn"
+                        disabled={ssSaving}
+                        onClick={() => void handlePublishShuoshuo('draft')}
+                      >
+                        草稿
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-primary blog-act-btn"
+                        disabled={ssSaving || (!ssText.trim() && ssImages.length === 0)}
+                        onClick={() => void handlePublishShuoshuo('publish')}
+                      >
+                        {ssSaving ? <Loader2 size={13} className="spin" /> : <Send size={13} />}
+                        <span>{ssEditId ? '保存修改' : '发布说说'}</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="ss-feed">
+                  {filteredShuoshuos.map((item) => (
+                    <article key={item.id} className="ss-card">
+                      <div className="ss-card-head">
+                        <span className="ss-card-meta">
+                          <span className={`blog-dot is-${item.status === 'publish' ? 'pub' : 'draft'}`} />
+                          <span>{formatFeedDate(item.date)}</span>
+                          {item.status !== 'publish' && <span className="ss-draft-tag">草稿</span>}
+                        </span>
+                        <div className="ss-card-actions">
+                          {item.link && window.desktopBridge?.openExternalUrl && (
+                            <button
+                              type="button"
+                              className="blog-icon-btn"
+                              title="在浏览器查看"
+                              onClick={() => void window.desktopBridge!.openExternalUrl(item.link)}
+                            >
+                              <ExternalLink size={13} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="blog-icon-btn"
+                            title="编辑"
+                            onClick={() => openShuoshuoFeed(item)}
+                          >
+                            <Pencil size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="blog-icon-btn is-danger-ico"
+                            title="移入回收站"
+                            onClick={() => void handleDeleteShuoshuo(item)}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      </div>
+                      {item.title && <div className="ss-card-title">{item.title}</div>}
+                      <div
+                        className="ss-card-body"
+                        dangerouslySetInnerHTML={{ __html: item.content || '' }}
+                      />
+                    </article>
+                  ))}
+                  {filteredShuoshuos.length === 0 && (
+                    <div className="blog-empty-hint">还没有说说，发第一条吧！</div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeView.kind === 'post' && (
           <div className="blog-editor-shell">
             <div className="blog-toolbar">
               <div className="blog-fmt-group">
@@ -693,12 +1066,12 @@ export const BlogWorkspace: React.FC<Props> = ({
                     查看
                   </button>
                 )}
-                {activeId !== 'new' && (
+                {activeView.id !== 'new' && (
                   <button
                     type="button"
                     className="btn-secondary blog-act-btn is-danger-ico"
                     title="移入 WordPress 回收站"
-                    onClick={() => void handleDelete()}
+                    onClick={() => void handleDeletePost()}
                   >
                     <Trash2 size={13} />
                   </button>
@@ -707,7 +1080,7 @@ export const BlogWorkspace: React.FC<Props> = ({
                   type="button"
                   className="btn-secondary blog-act-btn"
                   disabled={saving}
-                  onClick={() => void handleSave('draft')}
+                  onClick={() => void handleSavePost('draft')}
                 >
                   存为草稿
                 </button>
@@ -715,10 +1088,10 @@ export const BlogWorkspace: React.FC<Props> = ({
                   type="button"
                   className="btn-primary blog-act-btn"
                   disabled={saving}
-                  onClick={() => void handleSave('publish')}
+                  onClick={() => void handleSavePost('publish')}
                 >
                   {saving ? <Loader2 size={13} className="spin" /> : <Send size={13} />}
-                  <span>{status === 'publish' && activeId !== 'new' ? '更新发布' : '发布文章'}</span>
+                  <span>{status === 'publish' && activeView.id !== 'new' ? '更新发布' : '发布文章'}</span>
                 </button>
               </div>
             </div>
@@ -757,7 +1130,7 @@ export const BlogWorkspace: React.FC<Props> = ({
               <div className="footer-left">
                 <span className="footer-sync-pill is-ok">
                   <span className={`footer-sync-dot${status === 'publish' ? '' : ' is-draft-dot'}`} />
-                  <span>{activeId === 'new' ? '新建文章' : status === 'publish' ? `已发布 · #${activeId}` : `草稿 · #${activeId}`}</span>
+                  <span>{activeView.id === 'new' ? '新建文章' : status === 'publish' ? `已发布 · #${activeView.id}` : `草稿 · #${activeView.id}`}</span>
                 </span>
               </div>
               <div className="footer-right">

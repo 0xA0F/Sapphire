@@ -278,7 +278,9 @@ export interface BlogCategory {
 
 export interface BlogPost {
   id: number;
+  postType?: 'post' | 'shuoshuo';
   title: string;
+  preview?: string;
   status: 'publish' | 'draft' | 'pending' | 'private' | 'future' | string;
   date: string;
   modified: string;
