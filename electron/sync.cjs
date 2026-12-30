@@ -419,9 +419,35 @@ class SyncManager {
     if (!fs.existsSync(src)) return null;
     const ext = path.extname(rel);
     const stem = rel.slice(0, rel.length - ext.length);
-    const conflictRel = `${stem}.sync-conflict-${formatConflictStamp()}${ext}`;
+    const stamp = formatConflictStamp();
+    const conflictRel = `${stem}.sync-conflict-${stamp}${ext}`;
     const dst = path.join(vaultDir, conflictRel);
     fs.mkdirSync(path.dirname(dst), { recursive: true });
+    if (ext.toLowerCase() === '.md') {
+      try {
+        let raw = fs.readFileSync(src, 'utf8');
+        const newId = `note_conflict_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        const shortLabel = `${stamp.slice(4, 6)}-${stamp.slice(6, 8)} ${stamp.slice(9, 11)}:${stamp.slice(11, 13)}`;
+        if (/^---\r?\n[\s\S]*?\r?\n---/.test(raw)) {
+          raw = raw.replace(/^(---\r?\n[\s\S]*?)(\r?\n---)/, (_m, head, tail) => {
+            let nextHead = head;
+            if (/^id:/m.test(nextHead)) {
+              nextHead = nextHead.replace(/^id:\s*.+$/m, `id: ${newId}`);
+            } else {
+              nextHead += `\nid: ${newId}`;
+            }
+            if (/^title:/m.test(nextHead)) {
+              nextHead = nextHead.replace(/^title:\s*(["']?)(.*?)\1$/m, (_tm, q, val) => `title: ${q}${val} (冲突副本 ${shortLabel})${q}`);
+            }
+            return `${nextHead}${tail}`;
+          });
+        }
+        fs.writeFileSync(dst, raw, 'utf8');
+        return conflictRel;
+      } catch {
+        // fall through to raw copy
+      }
+    }
     fs.copyFileSync(src, dst);
     return conflictRel;
   }
