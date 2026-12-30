@@ -1574,6 +1574,7 @@ export const App: React.FC = () => {
             onPermanentDeleteNote={handlePermanentDeleteNote}
             onEmptyTrash={() => void handleEmptyTrash()}
             onOpenSettings={(tab = 'appearance') => setSettingsTab(tab)}
+            onSyncStatusChange={setSyncStatus}
           />
           {showSidebarExpanded && (
             <div

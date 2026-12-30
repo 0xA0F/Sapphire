@@ -18,13 +18,13 @@ import {
   Pencil,
   Pin,
   Recycle,
+  RefreshCw,
   RotateCcw,
   Search,
   Settings,
   SquarePen,
   Star,
   Trash2,
-  HelpCircle,
   Folder as FolderIcon,
   Image as ImageIcon,
   X,
@@ -32,6 +32,7 @@ import {
 } from 'lucide-react';
 import type { Folder, NoteSummary, SyncStatus } from '../types';
 import type { SettingsTab } from './SettingsModal';
+import { api } from '../services/api';
 import { renderEmphasisText } from './HighlightText';
 import { modCombo, modShiftCombo } from '../utils/platform';
 
@@ -75,6 +76,7 @@ interface Props {
   onPermanentDeleteNote: (noteId: string) => void;
   onEmptyTrash: () => void;
   onOpenSettings: (tab?: SettingsTab) => void;
+  onSyncStatusChange?: (status: SyncStatus) => void;
 }
 
 type InlineFolderEdit =
@@ -179,10 +181,33 @@ export const Sidebar: React.FC<Props> = ({
   onPermanentDeleteNote,
   onEmptyTrash,
   onOpenSettings,
+  onSyncStatusChange,
 }) => {
   const [inlineEdit, setInlineEdit] = useState<InlineFolderEdit | null>(null);
   const [inlineNoteEdit, setInlineNoteEdit] = useState<InlineNoteEdit | null>(null);
   const [ctxMenu, setCtxMenu] = useState<SidebarCtxMenu | null>(null);
+  const [syncPopoverOpen, setSyncPopoverOpen] = useState(false);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const syncPopoverRef = useRef<HTMLDivElement | null>(null);
+  const syncBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!syncPopoverOpen) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (syncPopoverRef.current?.contains(target) || syncBtnRef.current?.contains(target)) return;
+      setSyncPopoverOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSyncPopoverOpen(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [syncPopoverOpen]);
   const [ctxPos, setCtxPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
   const [dragGhost, setDragGhost] = useState<{
     kind: 'note' | 'folder';
@@ -1304,8 +1329,9 @@ export const Sidebar: React.FC<Props> = ({
         <span className="sidebar-foot-brand">蓝宝石</span>
         <div className="sidebar-foot-actions">
           <button
+            ref={syncBtnRef}
             type="button"
-            className="sb-foot-btn"
+            className={`sb-foot-btn${syncPopoverOpen ? ' active' : ''}`}
             data-role="open-sync-btn"
             title={
               syncStatus?.syncing
@@ -1313,15 +1339,15 @@ export const Sidebar: React.FC<Props> = ({
                 : syncStatus?.lastError
                   ? `云同步异常：${syncStatus.lastError}`
                   : syncStatus?.enabled
-                    ? `云端已连接${typeof syncStatus.latencyMs === 'number' ? ` · ${syncStatus.latencyMs} ms` : ''}（点击管理）`
-                    : '云同步未开启（点击配置）'
+                    ? `云端已连接${typeof syncStatus.latencyMs === 'number' ? ` · ${syncStatus.latencyMs} ms` : ''}`
+                    : '云同步未开启'
             }
-            onClick={() => onOpenSettings('sync')}
+            onClick={() => setSyncPopoverOpen((v) => !v)}
           >
-            <Cloud size={14} className={syncStatus?.syncing ? 'sync-pulse' : ''} />
+            <Cloud size={14} className={syncStatus?.syncing || syncBusy ? 'sync-pulse' : ''} />
             {syncStatus?.enabled && (
               <span
-                className={`sb-sync-dot${syncStatus.lastError ? ' is-err' : syncStatus.syncing ? ' is-busy' : ' is-ok'}`}
+                className={`sb-sync-dot${syncStatus.lastError ? ' is-err' : syncStatus.syncing || syncBusy ? ' is-busy' : ' is-ok'}`}
               />
             )}
           </button>
@@ -1339,15 +1365,6 @@ export const Sidebar: React.FC<Props> = ({
           <button
             type="button"
             className="sb-foot-btn"
-            data-role="open-shortcuts-btn"
-            title="快捷键与使用指南"
-            onClick={() => onOpenSettings('shortcuts')}
-          >
-            <HelpCircle size={14} />
-          </button>
-          <button
-            type="button"
-            className="sb-foot-btn"
             data-role="open-settings-btn"
             title={`设置 (${modCombo(',')})`}
             onClick={() => onOpenSettings('appearance')}
@@ -1355,6 +1372,95 @@ export const Sidebar: React.FC<Props> = ({
             <Settings size={14} />
           </button>
         </div>
+
+        {syncPopoverOpen && (() => {
+          const enabled = Boolean(syncStatus?.enabled);
+          const busy = Boolean(syncStatus?.syncing || syncBusy);
+          const hasErr = Boolean(syncStatus?.lastError);
+          const ms = typeof syncStatus?.latencyMs === 'number' ? syncStatus.latencyMs : null;
+          const msTone = ms === null ? '' : ms < 200 ? 'is-fast' : ms < 600 ? 'is-mid' : 'is-slow';
+          const lastTime = syncStatus?.lastSyncAt
+            ? new Date(syncStatus.lastSyncAt).toLocaleTimeString('zh-CN', { hour12: false })
+            : '尚未同步';
+          const host = (() => {
+            if (!syncStatus?.serverUrl) return '未配置';
+            try {
+              return new URL(syncStatus.serverUrl).host;
+            } catch {
+              return syncStatus.serverUrl;
+            }
+          })();
+          const handleSyncNow = async () => {
+            if (busy || !enabled) return;
+            setSyncBusy(true);
+            try {
+              const st = await api.runSyncNow();
+              onSyncStatusChange?.(st);
+            } catch {
+              // ignore
+            } finally {
+              setSyncBusy(false);
+            }
+          };
+          return (
+            <div ref={syncPopoverRef} className="sb-sync-popover" data-role="sync-popover">
+              <div className="sb-sync-pop-head">
+                <span className="sb-sync-pop-status">
+                  <span
+                    className={`footer-sync-dot${hasErr ? ' is-err' : busy ? ' is-busy' : enabled ? ' is-ok' : ''}`}
+                  />
+                  <span>
+                    {busy ? '正在同步...' : hasErr ? '同步异常' : enabled ? '云端已同步' : '云同步未开启'}
+                  </span>
+                </span>
+                {ms !== null && enabled && !hasErr && (
+                  <span className={`sb-sync-pop-ms ${msTone}`}>{ms} ms</span>
+                )}
+              </div>
+
+              <div className="sb-sync-pop-rows">
+                <div className="sb-sync-pop-row">
+                  <span>服务器</span>
+                  <span className="sb-sync-pop-val" title={syncStatus?.serverUrl || ''}>{host}</span>
+                </div>
+                <div className="sb-sync-pop-row">
+                  <span>已同步文件</span>
+                  <span className="sb-sync-pop-val">{syncStatus?.fileCount ?? 0} 个</span>
+                </div>
+                <div className="sb-sync-pop-row">
+                  <span>最近同步</span>
+                  <span className="sb-sync-pop-val">{lastTime}</span>
+                </div>
+              </div>
+
+              {hasErr && (
+                <div className="sb-sync-pop-err">{syncStatus?.lastError}</div>
+              )}
+
+              <div className="sb-sync-pop-actions">
+                <button
+                  type="button"
+                  className="btn-primary sb-sync-pop-btn"
+                  disabled={busy || !enabled}
+                  onClick={() => void handleSyncNow()}
+                >
+                  <RefreshCw size={12} className={busy ? 'spin' : ''} />
+                  <span>{busy ? '同步中' : '立即同步'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary sb-sync-pop-btn"
+                  onClick={() => {
+                    setSyncPopoverOpen(false);
+                    onOpenSettings('sync');
+                  }}
+                >
+                  配置
+                </button>
+              </div>
+            </div>
+          );
+        })()}
       </div>
 
       {ctxMenu && (

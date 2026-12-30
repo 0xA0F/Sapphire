@@ -3415,6 +3415,108 @@ body.is-sidebar-dragging * {
   font-variant-numeric: tabular-nums;
   color: #22c55e;
 }
+.sidebar-foot {
+  position: relative;
+}
+.sb-sync-popover {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: calc(100% + 6px);
+  z-index: 420;
+  padding: 12px;
+  border-radius: var(--md-sys-shape-corner-medium);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-lowest);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.sb-sync-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.sb-sync-pop-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--md-sys-color-on-surface);
+}
+.sb-sync-pop-status .footer-sync-dot.is-ok {
+  background: #22c55e;
+}
+.sb-sync-pop-status .footer-sync-dot.is-busy {
+  background: var(--md-sys-color-primary);
+  animation: sync-pulse-kf 1.1s ease-in-out infinite;
+}
+.sb-sync-pop-status .footer-sync-dot.is-err {
+  background: #f59e0b;
+}
+.sb-sync-pop-ms {
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 6px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-surface-container-high);
+}
+.sb-sync-pop-ms.is-fast {
+  color: #22c55e;
+}
+.sb-sync-pop-ms.is-mid {
+  color: #f59e0b;
+}
+.sb-sync-pop-ms.is-slow {
+  color: #ef4444;
+}
+.sb-sync-pop-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 6px;
+  border-top: 1px solid var(--md-sys-color-outline-variant);
+}
+.sb-sync-pop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--md-sys-color-on-surface-variant);
+}
+.sb-sync-pop-val {
+  color: var(--md-sys-color-on-surface);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sb-sync-pop-err {
+  font-size: 11px;
+  color: #f59e0b;
+  line-height: 1.4;
+  word-break: break-word;
+}
+.sb-sync-pop-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.sb-sync-pop-btn {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  flex: 1;
+  justify-content: center;
+}
+.sb-sync-pop-btn:last-child {
+  flex: 0 0 auto;
+}
 
 .img-size-toggle {
   display: inline-flex;

@@ -59,6 +59,9 @@ function atomicWriteBuffer(target, buf, mtimeMs) {
   }
 }
 
+const KEEP_ALIVE_HTTP = new http.Agent({ keepAlive: true, maxSockets: 4 });
+const KEEP_ALIVE_HTTPS = new https.Agent({ keepAlive: true, maxSockets: 4 });
+
 function httpRequest({ url, method = 'GET', headers = {}, body = null, timeoutMs = 30000 }) {
   return new Promise((resolve, reject) => {
     let parsed;
@@ -68,7 +71,8 @@ function httpRequest({ url, method = 'GET', headers = {}, body = null, timeoutMs
       reject(new Error('服务器地址格式不正确'));
       return;
     }
-    const client = parsed.protocol === 'https:' ? https : http;
+    const isHttps = parsed.protocol === 'https:';
+    const client = isHttps ? https : http;
     const reqHeaders = { ...headers };
     if (body !== null) {
       reqHeaders['Content-Length'] = Buffer.byteLength(body);
@@ -77,10 +81,11 @@ function httpRequest({ url, method = 'GET', headers = {}, body = null, timeoutMs
       {
         protocol: parsed.protocol,
         hostname: parsed.hostname,
-        port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+        port: parsed.port || (isHttps ? 443 : 80),
         path: parsed.pathname + parsed.search,
         method,
         headers: reqHeaders,
+        agent: isHttps ? KEEP_ALIVE_HTTPS : KEEP_ALIVE_HTTP,
         timeout: timeoutMs,
       },
       (res) => {
