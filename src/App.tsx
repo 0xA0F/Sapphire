@@ -136,6 +136,10 @@ export const App: React.FC = () => {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2400);
   }, []);
 
+  const handleBrushReady = useCallback(() => {
+    setLightbox(null);
+  }, []);
+
   const handleOpenLightbox = useCallback(
     (
       src: string,
@@ -1420,7 +1424,7 @@ export const App: React.FC = () => {
                       <BrushModal
                         request={bt.request}
                         isActive={isVis}
-                        onReady={() => setLightbox(null)}
+                        onReady={handleBrushReady}
                         onDirtyChange={makeDirtyHandler(bt.id)}
                         onRequestClose={(dirty) => requestCloseBrushTab(bt.id, dirty)}
                         onClose={() => closeBrushTabImmediate(bt.id, true)}

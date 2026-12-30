@@ -20,6 +20,7 @@ import type {
   BrushElement,
   BrushModalRequest,
   BrushPoint,
+  BrushStrokeStyle,
   BrushToolId,
   MediaViewportState,
 } from '../types';
@@ -38,13 +39,18 @@ import {
   clampFontSize,
   clampLineWidth,
   colorNeedsDarkBg,
+  controlPointForMidpoint,
+  drawBindTargetHighlight,
   drawBrushSizePreview,
   drawElement,
   drawSelectionRing,
   drawTextSizePreview,
+  findNearestBindable,
   getBounds,
+  getMidpointOnLineOrArrow,
   hitTest,
   makeRect,
+  resolveBoundPoint,
   snapLine,
   translateEl,
 } from './macbrush/engine';
@@ -150,6 +156,8 @@ export const BrushModal: React.FC<Props> = ({
 
   const [lineWidth, setLineWidth] = useState<number>(4);
   const [textFontSize, setTextFontSize] = useState<number>(22);
+  const [strokeStyle, setStrokeStyle] = useState<BrushStrokeStyle>('solid');
+  const [showBindHint, setShowBindHint] = useState(false);
   const [boardMode, setBoardMode] = useState<BoardMode>('whiteboard');
   const [canvasSize, setCanvasSize] = useState({ w: 1200, h: 720 });
   const [baseSize, setBaseSize] = useState({ w: 1000, h: 600 });
@@ -202,6 +210,10 @@ export const BrushModal: React.FC<Props> = ({
   const redoRef = useRef<BrushElement[][]>([]);
   const selectedIdRef = useRef<string | null>(null);
   const hoveredIdRef = useRef<string | null>(null);
+  const handleDragRef = useRef<{ elementId: string; handle: 'start' | 'mid' | 'end' } | null>(null);
+  const bindPreviewRef = useRef<{ target: BrushElement; point: BrushPoint } | null>(null);
+  const strokeStyleRef = useRef<BrushStrokeStyle>('solid');
+  strokeStyleRef.current = strokeStyle;
   const nextStepRef = useRef<number>(1);
   const inlineInputRef = useRef(inlineInput);
   inlineInputRef.current = inlineInput;
@@ -476,6 +488,53 @@ export const BrushModal: React.FC<Props> = ({
         ctx.save();
         ctx.setTransform(dpr * scaleX, 0, 0, dpr * scaleY, dpr * originX, dpr * originY);
         drawSelectionRing(ctx, target, true);
+        ctx.restore();
+      }
+    }
+
+    // 1b. Excalidraw-style bind target highlight (when drawing/dragging arrow endpoint near a box/text)
+    if (bindPreviewRef.current) {
+      ctx.save();
+      ctx.setTransform(dpr * scaleX, 0, 0, dpr * scaleY, dpr * originX, dpr * originY);
+      drawBindTargetHighlight(ctx, bindPreviewRef.current.target, bindPreviewRef.current.point);
+      ctx.restore();
+    }
+
+    // 1c. Excalidraw-style 3-point control handles for selected arrow / line (always crisp screen size!)
+    const selId = selectedIdRef.current;
+    if (selId) {
+      const selEl = elementsRef.current.find((el) => el.id === selId);
+      if (selEl && (selEl.type === 'arrow' || selEl.type === 'line') && selEl.start && selEl.end) {
+        const toScreen = (p: BrushPoint) => ({
+          x: originX + p.x * scaleX,
+          y: originY + p.y * scaleY,
+        });
+        const sp = toScreen(selEl.start);
+        const ep = toScreen(selEl.end);
+        const mp = toScreen(getMidpointOnLineOrArrow(selEl));
+
+        ctx.save();
+        // Start & end hollow circle handles (solid purple ring; slightly larger when bound)
+        for (const [pt, isBound] of [
+          [sp, Boolean(selEl.startBinding)],
+          [ep, Boolean(selEl.endBinding)],
+        ] as [BrushPoint, boolean][]) {
+          ctx.fillStyle = '#ffffff';
+          ctx.strokeStyle = isBound ? '#6347eb' : '#7c6df0';
+          ctx.lineWidth = isBound ? 2.4 : 1.9;
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, isBound ? 6 : 5.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+        // Midpoint solid purple dot handle (drag to bend arrow into a smooth curve!)
+        ctx.fillStyle = '#7c6df0';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(mp.x, mp.y, 5.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
         ctx.restore();
       }
     }
@@ -1136,7 +1195,18 @@ export const BrushModal: React.FC<Props> = ({
     };
   }, [renderOverlay, renderCanvas, isBlankCreate]);
 
-  // Load existing drawing or base screenshot on mount
+  const onReadyRef = useRef(onReady);
+  onReadyRef.current = onReady;
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
+  const renderCanvasRef = useRef(renderCanvas);
+  renderCanvasRef.current = renderCanvas;
+  const renderOverlayRef = useRef(renderOverlay);
+  renderOverlayRef.current = renderOverlay;
+  const isBlankCreateRef = useRef(isBlankCreate);
+  isBlankCreateRef.current = isBlankCreate;
+
+  // Load existing drawing or base screenshot ONCE per request (never re-fetch on parent re-render!)
   useEffect(() => {
     let cancelled = false;
     const init = async () => {
@@ -1179,7 +1249,7 @@ export const BrushModal: React.FC<Props> = ({
           setBoardMode('transparent');
         }
       } catch (err: any) {
-        onToast(err?.message || '初始化画板失败');
+        onToastRef.current(err?.message || '初始化画板失败');
       } finally {
         if (!cancelled) {
           const stageEl = stageRef.current;
@@ -1190,7 +1260,7 @@ export const BrushModal: React.FC<Props> = ({
               stageRect.height,
               canvasSizeRef.current.w,
               canvasSizeRef.current.h,
-              isBlankCreate
+              isBlankCreateRef.current
             );
             baseSizeRef.current = bSize;
             setBaseSize(bSize);
@@ -1211,11 +1281,11 @@ export const BrushModal: React.FC<Props> = ({
           setCanvasReady(true);
           window.requestAnimationFrame(() => {
             if (cancelled) return;
-            renderCanvas(true);
-            renderOverlay();
+            renderCanvasRef.current(true);
+            renderOverlayRef.current();
             if (!readySignaledRef.current) {
               readySignaledRef.current = true;
-              onReady?.();
+              onReadyRef.current?.();
             }
           });
         }
@@ -1225,7 +1295,7 @@ export const BrushModal: React.FC<Props> = ({
     return () => {
       cancelled = true;
     };
-  }, [request, onToast, onReady, renderCanvas, renderOverlay]);
+  }, [request]);
 
   useEffect(() => {
     renderCanvas(true);
@@ -1281,25 +1351,32 @@ export const BrushModal: React.FC<Props> = ({
     const editingId = cur.editingId;
     setInlineInput((prev) => ({ ...prev, visible: false, editingId: null, value: '' }));
 
+    let committedId: string | null = null;
     if (editingId) {
       const existing = elementsRef.current.find((el) => el.id === editingId);
       if (existing) {
         if (!text) {
           pushUndo();
           elementsRef.current = elementsRef.current.filter((el) => el.id !== editingId);
+          detachBindingsTo(editingId);
           if (selectedIdRef.current === editingId) selectedIdRef.current = null;
-        } else if (existing.text !== text || existing.fontSize !== cur.fontSize) {
-          pushUndo();
-          existing.text = text;
-          existing.fontSize = cur.fontSize;
-          existing.color = cur.color;
-          existing.isRainbow = cur.isRainbow;
+        } else {
+          if (existing.text !== text || existing.fontSize !== cur.fontSize) {
+            pushUndo();
+            existing.text = text;
+            existing.fontSize = cur.fontSize;
+            existing.color = cur.color;
+            existing.isRainbow = cur.isRainbow;
+            syncBoundArrows(editingId);
+          }
+          committedId = editingId;
         }
       }
     } else if (text) {
+      const newId = uid();
       pushUndo();
       elementsRef.current.push({
-        id: uid(),
+        id: newId,
         type: 'text',
         color: cur.color,
         isRainbow: cur.isRainbow,
@@ -1309,13 +1386,89 @@ export const BrushModal: React.FC<Props> = ({
         fontSize: cur.fontSize,
         createdAt: nowSec(),
       });
+      committedId = newId;
     }
+
+    // Match Obsidian/Excalidraw flow: after finishing text, auto-switch to Select/Move tool
+    if (committedId) {
+      selectedIdRef.current = committedId;
+      toolRef.current = 'select';
+      setTool('select');
+    }
+
     window.requestAnimationFrame(() => {
       setElementCount(elementsRef.current.length);
       renderCanvas(true);
+      renderOverlay();
       renderMinimap();
     });
-  }, [pushUndo, renderCanvas, renderMinimap]);
+  }, [pushUndo, renderCanvas, renderOverlay, renderMinimap]);
+
+  const syncBoundArrows = useCallback((movedId: string) => {
+    const target = elementsRef.current.find((e) => e.id === movedId);
+    if (!target) return;
+    for (const el of elementsRef.current) {
+      if (el.type !== 'arrow' && el.type !== 'line') continue;
+      if (el.startBinding?.elementId === movedId) {
+        const pt = resolveBoundPoint(target, el.startBinding);
+        if (pt) el.start = pt;
+      }
+      if (el.endBinding?.elementId === movedId) {
+        const pt = resolveBoundPoint(target, el.endBinding);
+        if (pt) el.end = pt;
+      }
+    }
+  }, []);
+
+  const detachBindingsTo = useCallback((removedId: string) => {
+    for (const el of elementsRef.current) {
+      if (el.startBinding?.elementId === removedId) el.startBinding = undefined;
+      if (el.endBinding?.elementId === removedId) el.endBinding = undefined;
+    }
+  }, []);
+
+  const hitTestArrowHandle = useCallback(
+    (el: BrushElement, clientX: number, clientY: number): 'start' | 'mid' | 'end' | null => {
+      if ((el.type !== 'arrow' && el.type !== 'line') || !el.start || !el.end) return null;
+      const { left, top, scaleX, scaleY, originX, originY } = getStageTransform();
+      const sx = clientX - left;
+      const sy = clientY - top;
+      const toScreen = (p: BrushPoint) => ({ x: originX + p.x * scaleX, y: originY + p.y * scaleY });
+      const sp = toScreen(el.start);
+      const ep = toScreen(el.end);
+      const mp = toScreen(getMidpointOnLineOrArrow(el));
+      const thresh = 12;
+      if (Math.hypot(sx - mp.x, sy - mp.y) <= thresh) return 'mid';
+      if (Math.hypot(sx - ep.x, sy - ep.y) <= thresh) return 'end';
+      if (Math.hypot(sx - sp.x, sy - sp.y) <= thresh) return 'start';
+      return null;
+    },
+    [getStageTransform]
+  );
+
+  const applyStrokeStyleToActive = useCallback(
+    (nextStyle: BrushStrokeStyle) => {
+      setStrokeStyle(nextStyle);
+      strokeStyleRef.current = nextStyle;
+      const selId = selectedIdRef.current;
+      if (!selId) return;
+      const target = elementsRef.current.find((el) => el.id === selId);
+      if (
+        target &&
+        (target.type === 'arrow' ||
+          target.type === 'line' ||
+          target.type === 'rectangle' ||
+          target.type === 'ellipse') &&
+        target.strokeStyle !== nextStyle
+      ) {
+        pushUndo();
+        target.strokeStyle = nextStyle;
+        renderCanvas(true);
+        renderOverlay();
+      }
+    },
+    [pushUndo, renderCanvas, renderOverlay]
+  );
 
   const eraseAt = (pt: BrushPoint) => {
     const tol = Math.max(4, Math.round(14 / Math.max(1, viewScaleRef.current)));
@@ -1326,6 +1479,7 @@ export const BrushModal: React.FC<Props> = ({
           dragStateRef.current.undoPushed = true;
         }
         const [removed] = elementsRef.current.splice(i, 1);
+        detachBindingsTo(removed.id);
         if (removed.id === selectedIdRef.current) selectedIdRef.current = null;
         if (removed.id === hoveredIdRef.current) hoveredIdRef.current = null;
         break;
@@ -1431,14 +1585,22 @@ export const BrushModal: React.FC<Props> = ({
         createdAt: pt.t,
       };
     } else if (t === 'arrow' || t === 'line') {
+      const bindSnap = !e.metaKey
+        ? findNearestBindable(elementsRef.current, pt, null, e.altKey)
+        : null;
+      const startPt = bindSnap ? bindSnap.point : { ...pt };
+      bindPreviewRef.current = bindSnap ? { target: bindSnap.target, point: bindSnap.point } : null;
+      setShowBindHint(true);
       activeElRef.current = {
         id: uid(),
         type: t,
         color: col,
         isRainbow,
         width: lineWidthRef.current,
-        start: { ...pt },
-        end: { ...pt },
+        strokeStyle: strokeStyleRef.current,
+        start: startPt,
+        end: { ...startPt },
+        startBinding: bindSnap?.binding,
         createdAt: pt.t,
       };
     } else if (t === 'rectangle' || t === 'ellipse') {
@@ -1448,6 +1610,7 @@ export const BrushModal: React.FC<Props> = ({
         color: col,
         isRainbow,
         width: lineWidthRef.current,
+        strokeStyle: strokeStyleRef.current,
         rect: { x: pt.x, y: pt.y, w: 0, h: 0 },
         filled: e.altKey,
         createdAt: pt.t,
@@ -1495,8 +1658,32 @@ export const BrushModal: React.FC<Props> = ({
       openInlineTextEditor(pt, col, isRainbow, textFontSizeRef.current, '', null);
       return;
     } else if (t === 'select') {
+      // First check if clicking one of the 3 control handles on the currently selected arrow/line
+      if (selectedIdRef.current) {
+        const curSel = elementsRef.current.find((el) => el.id === selectedIdRef.current);
+        if (curSel) {
+          const hitH = hitTestArrowHandle(curSel, e.clientX, e.clientY);
+          if (hitH) {
+            handleDragRef.current = { elementId: curSel.id, handle: hitH };
+            if (hitH === 'start' || hitH === 'end') setShowBindHint(true);
+            renderCanvas(true);
+            renderOverlay();
+            return;
+          }
+        }
+      }
       const idx = findHitElementIndex(pt, false);
-      selectedIdRef.current = idx >= 0 ? elementsRef.current[idx].id : null;
+      const picked = idx >= 0 ? elementsRef.current[idx] : null;
+      selectedIdRef.current = picked ? picked.id : null;
+      if (
+        picked &&
+        (picked.type === 'arrow' ||
+          picked.type === 'line' ||
+          picked.type === 'rectangle' ||
+          picked.type === 'ellipse')
+      ) {
+        setStrokeStyle(picked.strokeStyle || 'solid');
+      }
     } else if (t === 'eraser') {
       eraseAt(pt);
     }
@@ -1507,6 +1694,22 @@ export const BrushModal: React.FC<Props> = ({
   const handleCanvasDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const pt = clientToCanvasPoint(e.clientX, e.clientY);
     if (!pt) return;
+    // Double-clicking the midpoint handle of an arrow/line snaps it cleanly back to a straight line
+    if (selectedIdRef.current) {
+      const curSel = elementsRef.current.find((el) => el.id === selectedIdRef.current);
+      if (curSel && (curSel.type === 'arrow' || curSel.type === 'line')) {
+        const h = hitTestArrowHandle(curSel, e.clientX, e.clientY);
+        if (h === 'mid' && curSel.control) {
+          e.stopPropagation();
+          pushUndo();
+          curSel.control = undefined;
+          renderCanvas(true);
+          renderOverlay();
+          renderMinimap();
+          return;
+        }
+      }
+    }
     const hitIdx = findHitElementIndex(pt, true);
     if (hitIdx >= 0) {
       const el = elementsRef.current[hitIdx];
@@ -1534,11 +1737,59 @@ export const BrushModal: React.FC<Props> = ({
     const last = dragStateRef.current.last!;
     const active = activeElRef.current;
 
+    if (handleDragRef.current) {
+      const { elementId, handle } = handleDragRef.current;
+      const target = elementsRef.current.find((el) => el.id === elementId);
+      if (target && target.start && target.end) {
+        if (!dragStateRef.current.undoPushed) {
+          pushUndo();
+          dragStateRef.current.undoPushed = true;
+        }
+        if (handle === 'mid') {
+          const straightMid = {
+            x: (target.start.x + target.end.x) * 0.5,
+            y: (target.start.y + target.end.y) * 0.5,
+          };
+          const screenDist =
+            Math.hypot(pt.x - straightMid.x, pt.y - straightMid.y) *
+            Math.max(0.1, getStageTransform().scaleX);
+          if (screenDist < 8) {
+            target.control = undefined;
+          } else {
+            target.control = controlPointForMidpoint(target.start, target.end, pt);
+          }
+          bindPreviewRef.current = null;
+        } else {
+          const snap = !e.metaKey
+            ? findNearestBindable(elementsRef.current, pt, target.id, e.altKey)
+            : null;
+          const nextPt = snap ? snap.point : e.shiftKey ? snapLine(handle === 'end' ? target.start : target.end, pt) : pt;
+          if (handle === 'start') {
+            target.start = nextPt;
+            target.startBinding = snap?.binding;
+          } else {
+            target.end = nextPt;
+            target.endBinding = snap?.binding;
+          }
+          bindPreviewRef.current = snap ? { target: snap.target, point: snap.point } : null;
+        }
+      }
+      dragStateRef.current.last = pt;
+      renderCanvas(true);
+      renderOverlay();
+      return;
+    }
+
     if (active) {
       if (t === 'pen' || t === 'highlighter') {
         active.points!.push(pt);
       } else if (t === 'arrow' || t === 'line') {
-        active.end = e.shiftKey ? snapLine(start, pt) : pt;
+        const snap = !e.metaKey
+          ? findNearestBindable(elementsRef.current, pt, null, e.altKey)
+          : null;
+        active.end = snap ? snap.point : e.shiftKey ? snapLine(start, pt) : pt;
+        active.endBinding = snap?.binding;
+        bindPreviewRef.current = snap ? { target: snap.target, point: snap.point } : null;
       } else if (t === 'rectangle' || t === 'ellipse') {
         active.rect = makeRect(start, pt, e.shiftKey);
         active.filled = e.altKey;
@@ -1552,18 +1803,28 @@ export const BrushModal: React.FC<Props> = ({
           pushUndo();
           dragStateRef.current.undoPushed = true;
         }
+        // Moving an arrow manually detaches its bindings so it stays where dropped
+        if (target.type === 'arrow' || target.type === 'line') {
+          target.startBinding = undefined;
+          target.endBinding = undefined;
+        }
         translateEl(target, pt.x - last.x, pt.y - last.y);
+        syncBoundArrows(target.id);
       }
     } else if (t === 'eraser') {
       eraseAt(pt);
     }
     dragStateRef.current.last = pt;
     renderCanvas(true);
+    renderOverlay();
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!dragStateRef.current.isDown) return;
     dragStateRef.current.isDown = false;
+    handleDragRef.current = null;
+    bindPreviewRef.current = null;
+    setShowBindHint(false);
     const active = activeElRef.current;
     if (active) {
       const keep =
@@ -1728,11 +1989,15 @@ export const BrushModal: React.FC<Props> = ({
       if (e.key === 'Backspace' || e.key === 'Delete') {
         if (selectedIdRef.current) {
           e.preventDefault();
+          const delId = selectedIdRef.current;
           pushUndo();
-          elementsRef.current = elementsRef.current.filter((el) => el.id !== selectedIdRef.current);
+          elementsRef.current = elementsRef.current.filter((el) => el.id !== delId);
+          detachBindingsTo(delId);
           selectedIdRef.current = null;
+          setElementCount(elementsRef.current.length);
           renderCanvas(true);
           renderOverlay();
+          renderMinimap();
         }
         return;
       }
@@ -1840,7 +2105,7 @@ export const BrushModal: React.FC<Props> = ({
 
   const cycleBoard = () => {
     if (baseImgFileName) return;
-    setBoardMode((m) => (m === 'whiteboard' ? 'blackboard' : 'whiteboard'));
+    setBoardMode((m) => (m === 'blackboard' ? 'whiteboard' : 'blackboard'));
     markDirty(true);
   };
 
@@ -1882,22 +2147,22 @@ export const BrushModal: React.FC<Props> = ({
       className="brush-tab-shell"
       data-role="brush-tab-page"
     >
-      {/* Top Bar */}
+      {/* Slim Modern Top Bar */}
       <div className="brush-topbar">
         <div className="brush-title-group">
-          <span className="brush-badge">MacBrush</span>
           <span className="brush-title">
             {request.mode === 'edit-drawing'
-              ? '编辑矢量绘图（滚轮直接调粗细 / 字号）'
+              ? '编辑绘图'
               : request.mode === 'annotate-image'
-                ? '截图标注模式（滚轮直接调粗细 / 字号）'
-                : '新建白板绘图（滚轮直接调粗细 / 字号）'}
+                ? '标注图片'
+                : '新建画板'}
           </span>
           <span className="brush-dim">
             {canvasSize.w} × {canvasSize.h}
           </span>
           {isDirty && (
             <span className="brush-dirty-pill" data-role="brush-dirty-pill">
+              <span className="brush-dirty-dot" aria-hidden="true" />
               未保存
             </span>
           )}
@@ -1911,12 +2176,12 @@ export const BrushModal: React.FC<Props> = ({
               title="缩小画布 (-)"
               onClick={() => zoomByFactor(1 / 1.2)}
             >
-              <ZoomOut size={14} />
+              <ZoomOut size={13} />
             </button>
             <button
               type="button"
               className="brush-zoom-val"
-              title={`点击复位 100% 居中 (0) · ${modCombo('滚轮')} 缩放画布`}
+              title={`点击复位 100% (0) · ${modCombo('滚轮')} 缩放画布`}
               onClick={resetViewport}
             >
               {Math.round(viewScale * 100)}%
@@ -1927,7 +2192,7 @@ export const BrushModal: React.FC<Props> = ({
               title="放大画布 (+)"
               onClick={() => zoomByFactor(1.2)}
             >
-              <ZoomIn size={14} />
+              <ZoomIn size={13} />
             </button>
             <button
               type="button"
@@ -1935,28 +2200,31 @@ export const BrushModal: React.FC<Props> = ({
               title="复位居中 (0)"
               onClick={resetViewport}
             >
-              <RotateCcw size={13} />
+              <RotateCcw size={12} />
             </button>
           </div>
+
+          <span className="brush-top-sep" aria-hidden="true" />
+
           <button
             type="button"
-            className="brush-top-btn"
+            className="brush-top-btn is-icon"
             disabled={loading}
             title="导出本地 PNG"
             onClick={handleExportLocalPng}
           >
             <Download size={14} />
-            <span>导出 PNG</span>
           </button>
           <button
             type="button"
-            className="brush-top-btn"
+            className="brush-top-btn is-icon"
             title="快捷键指南 (?)"
             onClick={() => setShowHud((v) => !v)}
           >
             <HelpCircle size={14} />
-            <span>快捷键</span>
           </button>
+
+          <span className="brush-top-sep" aria-hidden="true" />
 
           {request.mode === 'annotate-image' ? (
             <>
@@ -1965,10 +2233,11 @@ export const BrushModal: React.FC<Props> = ({
                 className="brush-top-btn"
                 data-role="brush-save-copy-btn"
                 disabled={saving || loading}
+                title="另存为新图片到原图右侧"
                 onClick={() => void handleSave(false)}
               >
-                <CopyPlus size={14} />
-                <span>另存到右侧</span>
+                <CopyPlus size={13} />
+                <span>另存</span>
               </button>
               <button
                 type="button"
@@ -1977,8 +2246,8 @@ export const BrushModal: React.FC<Props> = ({
                 disabled={saving || loading}
                 onClick={() => void handleSave(true)}
               >
-                <Check size={15} />
-                <span>{saving ? '保存中...' : '确定覆盖原图'}</span>
+                <Check size={13} />
+                <span>{saving ? '保存中…' : '覆盖原图'}</span>
               </button>
             </>
           ) : (
@@ -1989,8 +2258,8 @@ export const BrushModal: React.FC<Props> = ({
               disabled={saving || loading}
               onClick={() => void handleSave(true)}
             >
-              <Check size={15} />
-              <span>{saving ? '保存中...' : request.mode === 'edit-drawing' ? '确定并更新' : '确定并插入'}</span>
+              <Check size={13} />
+              <span>{saving ? '保存中…' : request.mode === 'edit-drawing' ? '保存更新' : '保存插入'}</span>
             </button>
           )}
 
@@ -2001,7 +2270,7 @@ export const BrushModal: React.FC<Props> = ({
             onClick={() => onRequestClose(dirtyRef.current)}
             title="关闭画板"
           >
-            <X size={18} />
+            <X size={15} />
           </button>
         </div>
       </div>
@@ -2095,6 +2364,12 @@ export const BrushModal: React.FC<Props> = ({
           </div>
         )}
         <canvas ref={overlayRef} className="brush-overlay-canvas" aria-hidden="true" />
+
+        {showBindHint && (
+          <div className="brush-bind-hint" data-role="brush-bind-hint">
+            按住 <kbd>⌘</kbd> 停用绑定 · 按住 <kbd>⌥</kbd> 吸附固定边中点 · 选中后可拖三点拉弧线
+          </div>
+        )}
 
         {/* MacBrush Signature Bottom-Right Minimap & Zoom Locator */}
         {showMinimap && (
@@ -2238,6 +2513,29 @@ export const BrushModal: React.FC<Props> = ({
 
         <span className="dock-sep" />
 
+        <div className="dock-group dock-stroke-styles" role="group" aria-label="线条样式">
+          {(
+            [
+              { id: 'solid', name: '实线', svg: '<line x1="3" y1="12" x2="21" y2="12" stroke-width="2.2"/>' },
+              { id: 'dashed', name: '虚线', svg: '<line x1="3" y1="12" x2="21" y2="12" stroke-width="2.2" stroke-dasharray="4.5 3"/>' },
+              { id: 'dotted', name: '点线', svg: '<line x1="4" y1="12" x2="20" y2="12" stroke-width="2.6" stroke-linecap="round" stroke-dasharray="0.5 4.8"/>' },
+            ] as { id: BrushStrokeStyle; name: string; svg: string }[]
+          ).map((st) => (
+            <button
+              key={st.id}
+              type="button"
+              className={`dock-tool is-stroke-style${strokeStyle === st.id ? ' active' : ''}`}
+              data-stroke-style={st.id}
+              title={`线条样式：${st.name}`}
+              onClick={() => applyStrokeStyleToActive(st.id)}
+            >
+              <svg viewBox="0 0 24 24" dangerouslySetInnerHTML={{ __html: st.svg }} />
+            </button>
+          ))}
+        </div>
+
+        <span className="dock-sep" />
+
         <div className="dock-group">
           {!baseImgFileName && (
             <button
@@ -2245,13 +2543,13 @@ export const BrushModal: React.FC<Props> = ({
               className="dock-tool"
               data-role="brush-board-toggle"
               title={
-                boardMode === 'whiteboard'
-                  ? '当前白板点阵 · 点击切换黑板 (B)'
-                  : '当前黑板点阵 · 点击切换白板 (W)'
+                boardMode === 'blackboard'
+                  ? '当前黑板点阵 · 点击切换白板 (W)'
+                  : '当前白板点阵 · 点击切换黑板 (B)'
               }
               onClick={cycleBoard}
             >
-              {boardMode === 'whiteboard' ? <Moon size={15} /> : <Sun size={15} />}
+              {boardMode === 'blackboard' ? <Sun size={15} /> : <Moon size={15} />}
             </button>
           )}
           <button

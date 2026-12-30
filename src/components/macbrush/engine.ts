@@ -1,4 +1,4 @@
-import type { BrushElement, BrushPoint, BrushRect } from '../../types';
+import type { BrushBinding, BrushElement, BrushPoint, BrushRect, BrushStrokeStyle } from '../../types';
 
 /**
  * Faithful TypeScript / Canvas2D port of MacBrush's native Swift engine:
@@ -32,8 +32,8 @@ export const MAX_LINE_WIDTH = 24;
 export const MIN_FONT_SIZE = 10;
 export const MAX_FONT_SIZE = 96;
 
-export const TEXT_PAD_X = 8;
-export const TEXT_PAD_Y = 4;
+export const TEXT_PAD_X = 9;
+export const TEXT_PAD_Y = 5;
 export const TEXT_CORNER_RADIUS = 7;
 export const TEXT_FONT_FAMILY =
   '"Hannotate SC", "HannotateSC-W5", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
@@ -130,7 +130,7 @@ export function measureTextBlock(content: string, fontSize: number): {
 } {
   const text = content && content.length > 0 ? content : '字';
   const lines = text.split(/\r?\n/);
-  const lineHeight = fontSize * 1.28 + Math.max(2, fontSize * 0.16);
+  const lineHeight = fontSize * 1.24;
   const ctx = getMeasureCtx();
   let maxW = 0;
   if (ctx) {
@@ -145,9 +145,13 @@ export function measureTextBlock(content: string, fontSize: number): {
       maxW = Math.max(maxW, est);
     }
   }
+  const h =
+    lines.length <= 1
+      ? Math.ceil(fontSize * 1.06)
+      : Math.ceil((lines.length - 1) * lineHeight + fontSize * 1.06);
   return {
     w: Math.ceil(Math.max(maxW, fontSize * 0.6)),
-    h: Math.ceil(lines.length * lineHeight),
+    h,
     lineHeight,
     lines,
   };
@@ -181,11 +185,22 @@ export function getBounds(el: BrushElement): BrushRect {
   }
   if ((el.type === 'arrow' || el.type === 'line') && el.start && el.end) {
     const pad = Math.max(10, el.width * 2.2);
+    let minX = Math.min(el.start.x, el.end.x);
+    let maxX = Math.max(el.start.x, el.end.x);
+    let minY = Math.min(el.start.y, el.end.y);
+    let maxY = Math.max(el.start.y, el.end.y);
+    if (el.control) {
+      const mid = getMidpointOnLineOrArrow(el);
+      minX = Math.min(minX, mid.x);
+      maxX = Math.max(maxX, mid.x);
+      minY = Math.min(minY, mid.y);
+      maxY = Math.max(maxY, mid.y);
+    }
     return {
-      x: Math.min(el.start.x, el.end.x) - pad,
-      y: Math.min(el.start.y, el.end.y) - pad,
-      w: Math.abs(el.end.x - el.start.x) + pad * 2,
-      h: Math.abs(el.end.y - el.start.y) + pad * 2,
+      x: minX - pad,
+      y: minY - pad,
+      w: maxX - minX + pad * 2,
+      h: maxY - minY + pad * 2,
     };
   }
   if ((el.type === 'rectangle' || el.type === 'ellipse' || el.type === 'mosaic') && el.rect) {
@@ -215,7 +230,22 @@ export function hitTest(el: BrushElement, p: BrushPoint, tol = 12): boolean {
     return false;
   }
   if ((el.type === 'arrow' || el.type === 'line') && el.start && el.end) {
-    return distToSeg(p, el.start, el.end) <= tol + el.width * 0.8;
+    const effTol = tol + el.width * 0.8;
+    if (!el.control) {
+      return distToSeg(p, el.start, el.end) <= effTol;
+    }
+    let prev = el.start;
+    for (let i = 1; i <= 20; i++) {
+      const t = i / 20;
+      const omt = 1 - t;
+      const cur = {
+        x: omt * omt * el.start.x + 2 * omt * t * el.control.x + t * t * el.end.x,
+        y: omt * omt * el.start.y + 2 * omt * t * el.control.y + t * t * el.end.y,
+      };
+      if (distToSeg(p, prev, cur) <= effTol) return true;
+      prev = cur;
+    }
+    return false;
   }
   if (el.type === 'rectangle' && el.rect) {
     const r = el.rect;
@@ -266,6 +296,10 @@ export function translateEl(el: BrushElement, dx: number, dy: number): void {
     el.start.y += dy;
     el.end.x += dx;
     el.end.y += dy;
+    if (el.control) {
+      el.control.x += dx;
+      el.control.y += dy;
+    }
   }
   if (el.rect) {
     el.rect.x += dx;
@@ -579,36 +613,199 @@ function drawHighlighterBody(
   ctx.restore();
 }
 
+// ===== Stroke dash, curve midpoint, and Excalidraw-style arrow binding helpers =====
+export function getLineDash(style: BrushStrokeStyle | undefined, width: number): number[] {
+  if (style === 'dashed') return [Math.max(8, width * 3.1), Math.max(5, width * 1.9)];
+  if (style === 'dotted') return [0.5, Math.max(6, width * 2.3)];
+  return [];
+}
+
+export function getMidpointOnLineOrArrow(el: BrushElement): BrushPoint {
+  if (!el.start || !el.end) return { x: 0, y: 0 };
+  if (!el.control) {
+    return { x: (el.start.x + el.end.x) * 0.5, y: (el.start.y + el.end.y) * 0.5 };
+  }
+  return {
+    x: 0.25 * el.start.x + 0.5 * el.control.x + 0.25 * el.end.x,
+    y: 0.25 * el.start.y + 0.5 * el.control.y + 0.25 * el.end.y,
+  };
+}
+
+export function controlPointForMidpoint(start: BrushPoint, end: BrushPoint, mid: BrushPoint): BrushPoint {
+  return {
+    x: 2 * mid.x - 0.5 * (start.x + end.x),
+    y: 2 * mid.y - 0.5 * (start.y + end.y),
+  };
+}
+
+export function isBindableTarget(el: BrushElement): boolean {
+  return el.type === 'rectangle' || el.type === 'ellipse' || el.type === 'text' || el.type === 'stepBadge';
+}
+
+export function getTargetCoreRect(el: BrushElement): BrushRect | null {
+  if ((el.type === 'rectangle' || el.type === 'ellipse') && el.rect) {
+    return el.rect;
+  }
+  if (el.type === 'text' && el.pos) {
+    return getTextPillRect(el.pos, el.text || '', el.fontSize || 20);
+  }
+  if (el.type === 'stepBadge' && el.center) {
+    const r = stepBadgeRadius(el.width);
+    return { x: el.center.x - r, y: el.center.y - r, w: r * 2, h: r * 2 };
+  }
+  return null;
+}
+
+export function resolveBoundPoint(target: BrushElement, binding: BrushBinding): BrushPoint | null {
+  const r = getTargetCoreRect(target);
+  if (!r) return null;
+  const cx = r.x + r.w * binding.anchorX;
+  const cy = r.y + r.h * binding.anchorY;
+  // Slightly push cardinal edge points outward so the arrowhead sits crisply beside the box
+  const gap = 3;
+  if (target.type === 'ellipse' || target.type === 'stepBadge') {
+    const rx = r.w / 2;
+    const ry = r.h / 2;
+    const dx = cx - (r.x + rx);
+    const dy = cy - (r.y + ry);
+    const norm = Math.hypot(dx / Math.max(1, rx), dy / Math.max(1, ry));
+    if (norm > 0.01) {
+      const ang = Math.atan2(dy / Math.max(1, ry), dx / Math.max(1, rx));
+      return { x: r.x + rx + Math.cos(ang) * (rx + gap), y: r.y + ry + Math.sin(ang) * (ry + gap) };
+    }
+  }
+  let ox = cx;
+  let oy = cy;
+  if (Math.abs(binding.anchorX) < 0.02) ox -= gap;
+  else if (Math.abs(binding.anchorX - 1) < 0.02) ox += gap;
+  if (Math.abs(binding.anchorY) < 0.02) oy -= gap;
+  else if (Math.abs(binding.anchorY - 1) < 0.02) oy += gap;
+  return { x: ox, y: oy };
+}
+
+export function findNearestBindable(
+  elements: BrushElement[],
+  pt: BrushPoint,
+  excludeId: string | null,
+  fixedCardinal: boolean,
+  threshold = 28
+): { target: BrushElement; binding: BrushBinding; point: BrushPoint } | null {
+  let best: { target: BrushElement; binding: BrushBinding; point: BrushPoint; dist: number } | null = null;
+  const cardinals: [number, number][] = [
+    [0.5, 0],
+    [1, 0.5],
+    [0.5, 1],
+    [0, 0.5],
+  ];
+
+  for (let i = elements.length - 1; i >= 0; i--) {
+    const el = elements[i];
+    if (!isBindableTarget(el) || el.id === excludeId) continue;
+    const r = getTargetCoreRect(el);
+    if (!r || r.w < 4 || r.h < 4) continue;
+
+    // Must be inside or within threshold of target box
+    const inExpanded =
+      pt.x >= r.x - threshold &&
+      pt.x <= r.x + r.w + threshold &&
+      pt.y >= r.y - threshold &&
+      pt.y <= r.y + r.h + threshold;
+    if (!inExpanded) continue;
+
+    let anchorX = 0.5;
+    let anchorY = 0;
+    if (fixedCardinal) {
+      let minD = Infinity;
+      for (const [ax, ay] of cardinals) {
+        const px = r.x + r.w * ax;
+        const py = r.y + r.h * ay;
+        const d = Math.hypot(pt.x - px, pt.y - py);
+        if (d < minD) {
+          minD = d;
+          anchorX = ax;
+          anchorY = ay;
+        }
+      }
+    } else {
+      // Snap to nearest point on the perimeter (clamped to box edges)
+      const cx = Math.max(r.x, Math.min(r.x + r.w, pt.x));
+      const cy = Math.max(r.y, Math.min(r.y + r.h, pt.y));
+      const dL = Math.abs(cx - r.x);
+      const dR = Math.abs(r.x + r.w - cx);
+      const dT = Math.abs(cy - r.y);
+      const dB = Math.abs(r.y + r.h - cy);
+      const m = Math.min(dL, dR, dT, dB);
+      let sx = cx;
+      let sy = cy;
+      if (m === dL) sx = r.x;
+      else if (m === dR) sx = r.x + r.w;
+      else if (m === dT) sy = r.y;
+      else sy = r.y + r.h;
+      anchorX = (sx - r.x) / Math.max(1, r.w);
+      anchorY = (sy - r.y) / Math.max(1, r.h);
+    }
+
+    const binding: BrushBinding = { elementId: el.id, anchorX, anchorY, fixed: fixedCardinal || undefined };
+    const snapPt = resolveBoundPoint(el, binding);
+    if (!snapPt) continue;
+    const dist = Math.hypot(pt.x - snapPt.x, pt.y - snapPt.y);
+    if (!best || dist < best.dist) {
+      best = { target: el, binding, point: snapPt, dist };
+    }
+  }
+  return best ? { target: best.target, binding: best.binding, point: best.point } : null;
+}
+
 function drawLineBody(ctx: CanvasRenderingContext2D, el: BrushElement, stroke: string) {
   if (!el.start || !el.end) return;
+  ctx.save();
   ctx.strokeStyle = stroke;
   ctx.lineWidth = el.width;
   ctx.lineCap = 'round';
+  ctx.setLineDash(getLineDash(el.strokeStyle, el.width));
   ctx.beginPath();
   ctx.moveTo(el.start.x, el.start.y);
-  ctx.lineTo(el.end.x, el.end.y);
+  if (el.control) {
+    ctx.quadraticCurveTo(el.control.x, el.control.y, el.end.x, el.end.y);
+  } else {
+    ctx.lineTo(el.end.x, el.end.y);
+  }
   ctx.stroke();
+  ctx.restore();
 }
 
 function drawArrowBody(ctx: CanvasRenderingContext2D, el: BrushElement, color: string) {
   if (!el.start || !el.end) return;
-  const dx = el.end.x - el.start.x;
-  const dy = el.end.y - el.start.y;
-  const len = Math.hypot(dx, dy);
-  if (len <= 1) return;
-  const ang = Math.atan2(dy, dx);
-  const hLen = Math.min(len * 0.45, Math.max(16, el.width * 4.2));
+  const ctrl = el.control;
+  const refPt = ctrl || el.start;
+  const dx = el.end.x - refPt.x;
+  const dy = el.end.y - refPt.y;
+  const totalLen = Math.hypot(el.end.x - el.start.x, el.end.y - el.start.y);
+  const tailLen = Math.hypot(dx, dy);
+  if (Math.max(totalLen, tailLen) <= 1) return;
+  const ang = tailLen > 0.5 ? Math.atan2(dy, dx) : Math.atan2(el.end.y - el.start.y, el.end.x - el.start.x);
+  const hLen = Math.min(Math.max(totalLen, tailLen) * 0.45, Math.max(16, el.width * 4.2));
   const hWid = hLen * 0.62;
   const sx = el.end.x - Math.cos(ang) * hLen * 0.68;
   const sy = el.end.y - Math.sin(ang) * hLen * 0.68;
+
+  ctx.save();
   ctx.strokeStyle = color;
   ctx.fillStyle = color;
   ctx.lineWidth = el.width;
   ctx.lineCap = 'round';
+  ctx.setLineDash(getLineDash(el.strokeStyle, el.width));
   ctx.beginPath();
   ctx.moveTo(el.start.x, el.start.y);
-  ctx.lineTo(sx, sy);
+  if (ctrl) {
+    ctx.quadraticCurveTo(ctrl.x, ctrl.y, sx, sy);
+  } else {
+    ctx.lineTo(sx, sy);
+  }
   ctx.stroke();
+
+  // Crisp solid swallowtail arrowhead (never dashed)
+  ctx.setLineDash([]);
   ctx.beginPath();
   ctx.moveTo(el.end.x, el.end.y);
   ctx.lineTo(
@@ -625,12 +822,14 @@ function drawArrowBody(ctx: CanvasRenderingContext2D, el: BrushElement, color: s
   );
   ctx.closePath();
   ctx.fill();
+  ctx.restore();
 }
 
 function drawRectBody(ctx: CanvasRenderingContext2D, el: BrushElement, color: string) {
   if (!el.rect) return;
   const r = el.rect;
   const rad = Math.min(10, Math.min(r.w, r.h) * 0.16);
+  ctx.save();
   ctx.beginPath();
   ctx.roundRect(r.x, r.y, r.w, r.h, rad);
   if (el.filled) {
@@ -640,12 +839,16 @@ function drawRectBody(ctx: CanvasRenderingContext2D, el: BrushElement, color: st
   ctx.strokeStyle = color;
   ctx.lineWidth = el.width;
   ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.setLineDash(getLineDash(el.strokeStyle, el.width));
   ctx.stroke();
+  ctx.restore();
 }
 
 function drawEllipseBody(ctx: CanvasRenderingContext2D, el: BrushElement, color: string) {
   if (!el.rect) return;
   const r = el.rect;
+  ctx.save();
   ctx.beginPath();
   ctx.ellipse(r.x + r.w / 2, r.y + r.h / 2, Math.max(0.5, r.w / 2), Math.max(0.5, r.h / 2), 0, 0, Math.PI * 2);
   if (el.filled) {
@@ -654,7 +857,10 @@ function drawEllipseBody(ctx: CanvasRenderingContext2D, el: BrushElement, color:
   }
   ctx.strokeStyle = color;
   ctx.lineWidth = el.width;
+  ctx.lineCap = 'round';
+  ctx.setLineDash(getLineDash(el.strokeStyle, el.width));
   ctx.stroke();
+  ctx.restore();
 }
 
 function drawTextElement(ctx: CanvasRenderingContext2D, el: BrushElement) {
@@ -687,7 +893,7 @@ function drawTextElement(ctx: CanvasRenderingContext2D, el: BrushElement) {
   ctx.stroke();
 
   ctx.font = `500 ${fs}px ${TEXT_FONT_FAMILY}`;
-  ctx.textBaseline = 'top';
+  ctx.textBaseline = 'middle';
   if (el.isRainbow) {
     ctx.fillStyle = makeRainbowGradient(
       ctx,
@@ -701,7 +907,7 @@ function drawTextElement(ctx: CanvasRenderingContext2D, el: BrushElement) {
     ctx.fillStyle = el.color;
   }
   for (let i = 0; i < m.lines.length; i++) {
-    ctx.fillText(m.lines[i], el.pos.x, el.pos.y + i * m.lineHeight + Math.max(1, fs * 0.1));
+    ctx.fillText(m.lines[i], el.pos.x, el.pos.y + i * m.lineHeight + fs * 0.54);
   }
 }
 
@@ -819,9 +1025,35 @@ export function drawElement(
   }
   ctx.restore();
 
-  if (selected) {
+  if (selected && el.type !== 'arrow' && el.type !== 'line') {
     drawSelectionRing(ctx, el, false);
   }
+}
+
+export function drawBindTargetHighlight(
+  ctx: CanvasRenderingContext2D,
+  target: BrushElement,
+  snapPoint: BrushPoint
+): void {
+  const r = getTargetCoreRect(target);
+  if (!r) return;
+  ctx.save();
+  ctx.strokeStyle = 'rgba(124, 109, 240, 0.85)';
+  ctx.lineWidth = 1.6;
+  ctx.setLineDash([4, 3]);
+  ctx.beginPath();
+  if (target.type === 'ellipse' || target.type === 'stepBadge') {
+    ctx.ellipse(r.x + r.w / 2, r.y + r.h / 2, r.w / 2 + 4, r.h / 2 + 4, 0, 0, Math.PI * 2);
+  } else {
+    ctx.roundRect(r.x - 4, r.y - 4, r.w + 8, r.h + 8, TEXT_CORNER_RADIUS + 3);
+  }
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = '#7c6df0';
+  ctx.beginPath();
+  ctx.arc(snapPoint.x, snapPoint.y, 4.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
 }
 
 export function drawSelectionRing(

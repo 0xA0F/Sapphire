@@ -140,6 +140,15 @@ export interface BrushRect {
   h: number;
 }
 
+export type BrushStrokeStyle = 'solid' | 'dashed' | 'dotted';
+
+export interface BrushBinding {
+  elementId: string;
+  anchorX: number;
+  anchorY: number;
+  fixed?: boolean;
+}
+
 export interface BrushElement {
   id: string;
   type: Exclude<BrushToolId, 'select' | 'eraser' | 'pan'>;
@@ -149,6 +158,10 @@ export interface BrushElement {
   points?: BrushPoint[];
   start?: BrushPoint;
   end?: BrushPoint;
+  control?: BrushPoint;
+  strokeStyle?: BrushStrokeStyle;
+  startBinding?: BrushBinding;
+  endBinding?: BrushBinding;
   rect?: BrushRect;
   filled?: boolean;
   center?: BrushPoint;
