@@ -276,7 +276,7 @@ export async function importExcalidrawToNote(params: {
     html: '<p></p>',
   });
 
-  // Upload any embedded image files referenced by image elements into note_images/
+  // Upload any embedded image files referenced by image elements into 附件/
   // Supports BOTH inline dataURL files AND Obsidian wiki-linked attachments (## Embedded Files)
   const uploadedFileCache = new Map<string, string>();
   if (raw.files && typeof raw.files === 'object') {

@@ -540,7 +540,7 @@ export const MdDocumentView: React.FC<Props> = ({
               className="fmt-btn fmt-labeled"
               disabled={importing}
               onClick={handleImportToNotebook}
-              title="把排版后的内容和本地图片一并复制进笔记本数据库"
+              title="把排版后的内容和本地图片一并导入当前笔记库（.md + 附件/）"
             >
               <FolderInput size={13} />
               <span>{importing ? '导入中' : '导入'}</span>

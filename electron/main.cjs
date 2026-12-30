@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, screen, shell } = require('electron');
-const { NotebookDB, ALLOWED_IMAGE_EXT, MIME_MAP } = require('./db.cjs');
+const { VaultStore, ALLOWED_IMAGE_EXT, MIME_MAP } = require('./vault.cjs');
 const { createNotebookServer, listenWithFallback } = require('./server.cjs');
 
 let mainWindow = null;
@@ -155,13 +155,24 @@ function getDataDir() {
 let isSwitchingStorage = false;
 
 function buildStorageController() {
+  const isVaultDir = (dir) => {
+    try {
+      return (
+        fs.existsSync(path.join(dir, '.sapphire')) ||
+        fs.existsSync(path.join(dir, 'user_notes.db'))
+      );
+    } catch {
+      return false;
+    }
+  };
+
   const getStorageInfo = () => {
     const defaultDir = normalizeDirPath(getDefaultDataDir());
     const currentDir = normalizeDirPath(notebookDb ? notebookDb.dataDir : getDataDir());
     const cfg = loadStorageConfig();
     const defaultHasDb = (() => {
       try {
-        return fs.existsSync(defaultDir) && fs.existsSync(path.join(defaultDir, 'user_notes.db'));
+        return fs.existsSync(defaultDir) && isVaultDir(defaultDir);
       } catch {
         return false;
       }
@@ -175,7 +186,7 @@ function buildStorageController() {
       let hasDb = false;
       try {
         exists = fs.existsSync(dir) && fs.statSync(dir).isDirectory();
-        if (exists) hasDb = fs.existsSync(path.join(dir, 'user_notes.db'));
+        if (exists) hasDb = isVaultDir(dir);
       } catch {
         exists = false;
       }
@@ -187,12 +198,15 @@ function buildStorageController() {
         isCurrent: pathsEqual(dir, currentDir),
       };
     });
-    const dbBytes =
+    const legacySqliteBytes =
       getFileSizeSafe(path.join(currentDir, 'user_notes.db')) +
       getFileSizeSafe(path.join(currentDir, 'user_notes.db-wal')) +
       getFileSizeSafe(path.join(currentDir, 'user_notes.db-shm'));
-    const imagesBytes = getDirSizeSafe(path.join(currentDir, 'note_images'));
-    const backupsBytes = getDirSizeSafe(path.join(currentDir, 'backups'));
+    const legacyImagesBytes = getDirSizeSafe(path.join(currentDir, 'note_images'));
+    const backupsBytes = getDirSizeSafe(path.join(currentDir, 'backups')) + legacySqliteBytes + legacyImagesBytes;
+    const imagesBytes = getDirSizeSafe(path.join(currentDir, '附件'));
+    const totalAll = getDirSizeSafe(currentDir);
+    const dbBytes = Math.max(0, totalAll - imagesBytes - backupsBytes);
     const totalBytes = dbBytes + imagesBytes + backupsBytes;
 
     return {
@@ -221,7 +235,7 @@ function buildStorageController() {
 
   const ensureNotBusy = () => {
     if (isSwitchingStorage) {
-      const err = new Error('正在切换或迁移数据库，请稍候...');
+      const err = new Error('正在切换或迁移笔记库，请稍候...');
       err.status = 409;
       throw err;
     }
@@ -246,9 +260,9 @@ function buildStorageController() {
       err.status = 400;
       throw err;
     }
-    if (fs.existsSync(path.join(targetDir, 'user_notes.db'))) {
+    if (isVaultDir(targetDir)) {
       const err = new Error(
-        '所选目录已存在 user_notes.db 笔记库，为防覆盖已有数据，请选择空白目录，或改用「新建 / 切换笔记库」'
+        '所选目录已存在笔记库，为防覆盖已有数据，请选择空白目录，或改用「新建 / 切换笔记库」'
       );
       err.status = 409;
       throw err;
@@ -263,26 +277,15 @@ function buildStorageController() {
       notebookDb.close();
       closedOld = true;
 
-      const srcDb = path.join(oldDir, 'user_notes.db');
-      const dstDb = path.join(targetDir, 'user_notes.db');
-      if (fs.existsSync(srcDb)) {
-        fs.copyFileSync(srcDb, dstDb);
-        const srcSize = fs.statSync(srcDb).size;
-        const dstSize = fs.statSync(dstDb).size;
-        if (srcSize !== dstSize) {
-          throw new Error(`数据库文件校验失败（源 ${srcSize} B / 目标 ${dstSize} B）`);
-        }
-      }
-      copyDirRecursive(path.join(oldDir, 'note_images'), path.join(targetDir, 'note_images'));
-      copyDirRecursive(path.join(oldDir, 'backups'), path.join(targetDir, 'backups'));
+      copyDirRecursive(oldDir, targetDir);
 
-      nextDb = new NotebookDB(targetDir);
+      nextDb = new VaultStore(targetDir);
       nextDb.listFolders();
       nextDb.getSettings();
 
       notebookDb = nextDb;
       persistRecent(targetDir, oldDir);
-      console.log(`[Sapphire] Migrated data directory: ${oldDir} -> ${targetDir}`);
+      console.log(`[Sapphire] Migrated Vault directory: ${oldDir} -> ${targetDir}`);
       return {
         ok: true,
         mode: 'migrate',
@@ -300,9 +303,9 @@ function buildStorageController() {
       }
       if (closedOld) {
         try {
-          notebookDb = new NotebookDB(oldDir);
+          notebookDb = new VaultStore(oldDir);
         } catch (reopenErr) {
-          console.error('[Sapphire] Failed to rollback to old DB:', reopenErr);
+          console.error('[Sapphire] Failed to rollback to old Vault:', reopenErr);
         }
       }
       throw err;
@@ -328,7 +331,7 @@ function buildStorageController() {
 
     assertDirWritable(targetDir);
 
-    const isExisting = fs.existsSync(path.join(targetDir, 'user_notes.db'));
+    const isExisting = isVaultDir(targetDir);
     let initialSettings = null;
     if (!isExisting) {
       const curSettings = notebookDb.getSettings();
@@ -349,7 +352,7 @@ function buildStorageController() {
       notebookDb.close();
       closedOld = true;
 
-      nextDb = new NotebookDB(
+      nextDb = new VaultStore(
         targetDir,
         isExisting ? {} : { skipWelcomeSeed: true, initialSettings }
       );
@@ -359,7 +362,7 @@ function buildStorageController() {
       notebookDb = nextDb;
       persistRecent(targetDir, oldDir);
       console.log(
-        `[Sapphire] Switched data directory (${isExisting ? 'open' : 'create'}): ${oldDir} -> ${targetDir}`
+        `[Sapphire] Switched Vault directory (${isExisting ? 'open' : 'create'}): ${oldDir} -> ${targetDir}`
       );
       return {
         ok: true,
@@ -378,9 +381,9 @@ function buildStorageController() {
       }
       if (closedOld) {
         try {
-          notebookDb = new NotebookDB(oldDir);
+          notebookDb = new VaultStore(oldDir);
         } catch (reopenErr) {
-          console.error('[Sapphire] Failed to rollback to old DB:', reopenErr);
+          console.error('[Sapphire] Failed to rollback to old Vault:', reopenErr);
         }
       }
       throw err;
@@ -1213,7 +1216,7 @@ if (!gotSingleInstanceLock) {
       app.dock.setIcon(path.join(__dirname, 'assets', 'sapphire-icon-mac.png'));
     }
     setupMacMenu();
-    notebookDb = new NotebookDB(getDataDir());
+    notebookDb = new VaultStore(getDataDir());
     const storageController = buildStorageController();
     server = createNotebookServer(storageController, getDistDir());
     activePort = await listenWithFallback(server, '127.0.0.1', 8899, 8920);

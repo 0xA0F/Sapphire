@@ -996,7 +996,7 @@ function drawMosaicElement(ctx: CanvasRenderingContext2D, el: BrushElement) {
   ctx.stroke();
 }
 
-// ===== Pasted image element cache (stores URL ref, never base64 in SQLite) =====
+// ===== Pasted image element cache (stores URL ref, never base64 in drawing JSON) =====
 const canvasImageCache = new Map<string, HTMLImageElement>();
 const canvasImageCallbacks = new Map<string, Set<() => void>>();
 

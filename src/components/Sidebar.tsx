@@ -770,7 +770,7 @@ export const Sidebar: React.FC<Props> = ({
 
   const renderFlatNoteRow = (
     note: NoteSummary,
-    opts: { showFolder?: boolean; highlight?: string; isTrash?: boolean } = {}
+    opts: { showFolder?: boolean; highlight?: string; isTrash?: boolean; compactStarred?: boolean } = {}
   ) => {
     const isActive = !opts.isTrash && note.note_id === activeNoteId;
     const titleText = note.title || '未命名笔记';
@@ -779,6 +779,46 @@ export const Sidebar: React.FC<Props> = ({
     if (!opts.isTrash && inlineNoteEdit?.noteId === note.note_id) {
       return renderInlineNoteRow(`rename-flat-${note.note_id}`);
     }
+
+    if (opts.compactStarred) {
+      const fullTooltip = note.folder ? `${note.folder} / ${titleText}` : titleText;
+      return (
+        <div
+          key={note.note_id}
+          data-note-id={note.note_id}
+          className={`tree-note is-compact is-starred-row${isActive ? ' active' : ''}`}
+          title={fullTooltip}
+          onClick={() => onSelectNote(note.note_id)}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setCtxPos({ left: e.clientX, top: e.clientY });
+            setCtxMenu({ kind: 'note', x: e.clientX, y: e.clientY, note });
+          }}
+        >
+          {note.pinned && (
+            <span title="已置顶" className="starred-pin-wrap">
+              <Pin size={10} className="note-pin-ico" fill="currentColor" />
+            </span>
+          )}
+          <span className="tree-note-title">{titleText}</span>
+          {(note.folder || note.image_count > 0) && (
+            <span className="tree-note-meta is-starred-meta">
+              {note.folder && (
+                <span className="tree-note-folder-inline">{note.folder}</span>
+              )}
+              {note.image_count > 0 && (
+                <span className="tree-note-img-count" title={`${note.image_count} 张图片/绘图`}>
+                  <ImageIcon size={10} />
+                  {note.image_count}
+                </span>
+              )}
+            </span>
+          )}
+        </div>
+      );
+    }
+
     return (
       <div
         key={note.note_id}
@@ -813,14 +853,20 @@ export const Sidebar: React.FC<Props> = ({
             </span>
           ) : (
             <span className="note-snippet-preview">
-              {note.snippet ? (highlight ? renderHighlighted(note.snippet, highlight) : note.snippet) : '空白笔记'}
+              {note.snippet
+                ? highlight
+                  ? renderHighlighted(note.snippet, highlight)
+                  : note.snippet
+                : note.image_count > 0
+                  ? '图片 / 绘图笔记'
+                  : '空白笔记'}
             </span>
           )}
         </div>
-        {opts.showFolder && (
+        {opts.showFolder && note.folder && (
           <div className="tree-note-folder-tag">
             <FolderIcon size={11} />
-            <span>{highlight ? renderHighlighted(note.folder || '未分组', highlight) : note.folder || '未分组'}</span>
+            <span>{highlight ? renderHighlighted(note.folder, highlight) : note.folder}</span>
           </div>
         )}
         {opts.isTrash && (
@@ -864,10 +910,19 @@ export const Sidebar: React.FC<Props> = ({
     );
   };
 
+  const getFolderTotalNotes = (folderId: string): number => {
+    let total = (notesByFolder.get(folderId) || []).length;
+    for (const child of childFoldersMap.get(folderId) || []) {
+      total += getFolderTotalNotes(child.folder_id);
+    }
+    return total;
+  };
+
   const renderFolder = (folder: Folder): React.ReactNode => {
     const isCollapsed = collapsedSet.has(folder.folder_id);
     const childFolders = childFoldersMap.get(folder.folder_id) || [];
     const childNotes = notesByFolder.get(folder.folder_id) || [];
+    const totalNotes = isCollapsed ? getFolderTotalNotes(folder.folder_id) : 0;
     const isDraggingThis = dragGhost?.kind === 'folder' && dragGhost.id === folder.folder_id;
     const isDropInto = dropTarget?.type === 'folder-into' && dropTarget.folderId === folder.folder_id;
     const isBefore =
@@ -917,6 +972,16 @@ export const Sidebar: React.FC<Props> = ({
               {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
             </span>
             <span className="folder-name">{folder.name}</span>
+
+            {isCollapsed && totalNotes > 0 && (
+              <span
+                className="folder-count"
+                data-role="folder-collapsed-count"
+                title={`包含 ${totalNotes} 篇笔记`}
+              >
+                {totalNotes}
+              </span>
+            )}
 
             <span className="folder-hover-actions" onClick={(e) => e.stopPropagation()}>
               <button
@@ -1212,7 +1277,7 @@ export const Sidebar: React.FC<Props> = ({
                 <div className="tree-empty-sub">{renderEmphasisText('在笔记右上角点亮「★」即可加入重点列表')}</div>
               </div>
             ) : (
-              notes.map((n) => renderFlatNoteRow(n, { showFolder: true }))
+              notes.map((n) => renderFlatNoteRow(n, { compactStarred: true }))
             )}
           </>
         )}

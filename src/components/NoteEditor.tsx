@@ -331,7 +331,7 @@ export const NoteEditor: React.FC<Props> = ({
 
   const editor = useEditor({
     extensions,
-    content: note.html || '<p></p>',
+    content: note.html || (note.markdown ? markdownToTipTapHtml(note.markdown) : '<p></p>'),
     shouldRerenderOnTransaction: true,
     editorProps: {
       attributes: {
@@ -415,7 +415,10 @@ export const NoteEditor: React.FC<Props> = ({
 
     if (editor) {
       loadingRef.current = true;
-      editor.commands.setContent(note.html || '<p></p>', { emitUpdate: false });
+      editor.commands.setContent(
+        note.html || (note.markdown ? markdownToTipTapHtml(note.markdown) : '<p></p>'),
+        { emitUpdate: false }
+      );
       editor.view.dispatch(
         editor.state.tr.setMeta('normalizeImgSplit', true).setMeta('addToHistory', false)
       );

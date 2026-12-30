@@ -28,6 +28,8 @@ export interface Note {
   folder_id: string;
   title: string;
   html: string;
+  markdown?: string;
+  body_format?: 'html' | 'markdown';
   plain_text: string;
   images_json: string;
   important: boolean;

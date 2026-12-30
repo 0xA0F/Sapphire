@@ -946,8 +946,18 @@ body.is-sidebar-dragging * {
 }
 .folder-count {
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
   color: var(--md-sys-color-on-surface-variant);
-  padding: 0 var(--md-sys-space-1);
+  opacity: 0.72;
+  padding: 0;
+  margin-right: 1px;
+  text-align: right;
+  flex-shrink: 0;
+}
+@media (hover: hover) {
+  .tree-folder-head:hover .folder-count {
+    display: none;
+  }
 }
 
 .folder-hover-actions {
@@ -1036,6 +1046,32 @@ body.is-sidebar-dragging * {
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+}
+.tree-note-meta.is-starred-meta {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 44%;
+  gap: 6px;
+}
+.tree-note-folder-inline {
+  max-width: 78px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--md-sys-color-on-surface-variant);
+  opacity: 0.6;
+}
+.starred-pin-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.tree-note.is-starred-row.active .tree-note-folder-inline {
+  color: var(--md-sys-color-on-surface-variant);
+  opacity: 0.55;
 }
 .note-pin-ico {
   color: var(--md-sys-color-primary);

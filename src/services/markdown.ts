@@ -123,7 +123,7 @@ export function markdownToTipTapHtml(
 
 /**
  * Import TipTap HTML belonging to an external .md tab into the notebook database:
- * copies any relative local images into note_images/ and rewrites img tags to data-note-img.
+ * copies any relative local images into 附件/ and rewrites img tags to data-note-img.
  */
 export async function importMdHtmlAssets(html: string, baseDir: string, ownerId = 'md_import'): Promise<string> {
   const parser = new DOMParser();
@@ -272,6 +272,12 @@ export function tipTapHtmlToMarkdown(
       const c = el.style?.color;
       return c ? `<span style="color:${c}">${content}</span>` : content;
     },
+  });
+
+  // Preserve underline formatting losslessly
+  td.addRule('underlineTag', {
+    filter: 'u',
+    replacement: (content) => `<u>${content}</u>`,
   });
 
   // Preserve headerless tables and merged cells (colspan/rowspan) as compact HTML

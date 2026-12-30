@@ -1802,7 +1802,7 @@ export const App: React.FC = () => {
                   <div className="empty-workspace">
                     <SapphireLogo size={64} />
                     <h2>蓝宝石 · 打开即写</h2>
-                    <p>本地 SQLite 图文日记本 + 所见即所得 .md 阅读编辑 + 原生 MacBrush 画板</p>
+                    <p>本地 .md 文件夹库 · 所见即所得富文本 + 原生 MacBrush 画板</p>
                     <div className="empty-actions">
                       <button type="button" className="btn-primary" onClick={() => void handleCreateNote('')}>
                         <FilePlus2 size={16} />

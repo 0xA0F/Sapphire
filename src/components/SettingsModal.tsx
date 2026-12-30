@@ -74,20 +74,20 @@ const SHORTCUTS: { keys: string[]; label: string }[] = [
 
 const TIPS: { title: string; body: string }[] = [
   {
-    title: '拖入 / 打开 Markdown 文档',
-    body: `直接把「.md」文件拖入窗口，或按「${modCombo('O')}」以所见即所得排版打开；支持写回原文件或一键导入笔记本。`,
+    title: '拖入 / 打开 Markdown 与 Excalidraw',
+    body: `把「.md」或 Obsidian「.excalidraw(.md)」直接拖进窗口，或按「${modCombo('O')}」打开；普通文档按所见即所得排版，Excalidraw 会自动转为可编辑矢量画板（含附件图片与裁剪）。`,
   },
   {
-    title: '截图并排与原位标注',
-    body: `「${modCombo('V')}」贴入图片后打空格可自然并排；悬停图片可点击放大、拖拽角标调大小、或进入画板标注。`,
+    title: '左右分屏与 Chrome 式标签页',
+    body: '顶部标签支持左右平滑拖拽排序、往下轻拉脱离为独立窗口、拖回顶部标签栏磁吸归位；点击分屏按钮或右键标签可左右并排对照。',
   },
   {
     title: '原生「MacBrush」画板',
-    body: '双击任意绘图无损修改每一笔；画板内滚轮以指针为中心缩放，空格 + 左键 / 右键拖拽 / G 抓手平移，[ ] 调节画笔粗细。',
+    body: `双击任意绘图无损修改每一笔；支持「${modCombo('V')}」贴图与双击 8 点非破坏裁剪、文字 Enter 换行 / ${modCombo('Enter')} 提交、V 工具自由套索圈选、${modCombo('拖拽')} 快速复制、E 局部橡皮擦（[ / ] 调大小）。`,
   },
   {
-    title: '目录拖拽排序',
-    body: '在左侧目录树中按住笔记或分组标题上下拖拽即可手动排序，且不会影响修改时间。',
+    title: '纯 .md 文件夹库 & 目录拖拽排序',
+    body: '每篇笔记都是独立「.md」文件，可直接放进 iCloud / 网盘 / Git 同步或与 Obsidian 互通；侧栏拖拽排序不改变修改时间。',
   },
 ];
 
@@ -568,7 +568,7 @@ export const SettingsModal: React.FC<Props> = ({
                   <section className="settings-section">
                     <div className="settings-info-item">
                       <strong>本地隐私保护</strong>
-                      <span>API Token 仅保存在你本地 SQLite 数据库中，请求由本机服务直连所选模型接口，不经过任何第三方中转。</span>
+                      <span>API Token 仅保存在你本地的「.sapphire/settings.json」配置文件中，请求由本机服务直连所选模型接口，不经过任何第三方中转。</span>
                     </div>
                   </section>
                 </>
@@ -683,11 +683,11 @@ export const SettingsModal: React.FC<Props> = ({
                           </span>
                         </div>
                         <div className="settings-size-breakdown">
-                          <span>数据库 {formatStorageSize(storageInfo.stats.dbBytes)}</span>
+                          <span>笔记与画板 {formatStorageSize(storageInfo.stats.dbBytes)}</span>
                           <span className="settings-size-dot">·</span>
-                          <span>图片与绘图 {formatStorageSize(storageInfo.stats.imagesBytes)}</span>
+                          <span>附件图片 {formatStorageSize(storageInfo.stats.imagesBytes)}</span>
                           <span className="settings-size-dot">·</span>
-                          <span>备份 {formatStorageSize(storageInfo.stats.backupsBytes)}</span>
+                          <span>备份与旧档 {formatStorageSize(storageInfo.stats.backupsBytes)}</span>
                         </div>
                       </div>
                     )}
@@ -924,18 +924,18 @@ export const SettingsModal: React.FC<Props> = ({
                     <div className="settings-section-title">存储机制与同步提示</div>
                     <div className="settings-info-list">
                       <div className="settings-info-item storage-warn-card">
-                        <strong>自定义位置提示（本地盘推荐 / 网盘注意）</strong>
+                        <strong>可放心放入 iCloud / 网盘 / Git 同步</strong>
                         <span>
                           {renderEmphasisText(
-                            '放到「D 盘 / E 盘」或移动硬盘完全没问题；如果放到「OneDrive / iCloud / 坚果云」等同步网盘中，请勿在两台电脑上【同时打开】同一个笔记库，以免 SQLite 临时文件冲突。'
+                            '当前采用纯文件库架构（无数据库锁），改哪篇就只同步那一个「.md」文件；放到 iCloud、OneDrive、坚果云、Syncthing 或移动硬盘都更稳妥。'
                           )}
                         </span>
                       </div>
                       <div className="settings-info-item">
-                        <strong>本地 SQLite（WAL 模式）+ 独立图片目录</strong>
+                        <strong>纯 .md 文件夹库（与 Obsidian 互通）</strong>
                         <span>
                           {renderEmphasisText(
-                            '正文保存在「user_notes.db」，截图与画板原图存放在「note_images/」，迁移时原目录会完整保留作为安全备份。'
+                            '笔记直接按分组保存为「.md」文件，截图与画板预览存放在「附件/」，矢量源文件保存在「drawings/」，回收站在「.trash/」；设置与排序在「.sapphire/」。若是由旧版迁移而来，原 SQLite 数据会保留在「备份与旧档」中供安全备查。'
                           )}
                         </span>
                       </div>
