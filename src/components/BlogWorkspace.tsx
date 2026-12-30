@@ -12,12 +12,14 @@ import {
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
+  Code,
   ExternalLink,
   Folder,
   FolderOpen,
   Globe,
   Heading2,
   Heading3,
+  Highlighter,
   ImagePlus,
   Italic,
   List,
@@ -25,14 +27,20 @@ import {
   Loader2,
   MessageSquare,
   MessageSquarePlus,
+  Minus,
   Pencil,
   Plus,
   Quote,
+  Redo2,
   RefreshCw,
+  RemoveFormatting,
   Search,
   Send,
   Settings,
+  Strikethrough,
   Trash2,
+  Underline as UnderlineIcon,
+  Undo2,
   X,
 } from 'lucide-react';
 import type { BlogCategory, BlogConfig, BlogPost, StorageInfo } from '../types';
@@ -150,6 +158,12 @@ export const BlogWorkspace: React.FC<Props> = ({
   const [postLink, setPostLink] = useState('');
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<
+    | { kind: 'post'; id: number; title: string }
+    | { kind: 'shuoshuo'; item: BlogPost }
+    | null
+  >(null);
 
   // Shuoshuo X-style composer state
   const [ssEditId, setSsEditId] = useState<number | null>(null);
@@ -361,6 +375,13 @@ export const BlogWorkspace: React.FC<Props> = ({
         setStatus(saved.status === 'publish' ? 'publish' : 'draft');
         setPostLink(saved.link || '');
         setDirty(false);
+        const nowStr = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+        setSavedNotice(
+          finalStatus === 'publish'
+            ? `已更新发布 ${nowStr}`
+            : `草稿已保存 ${nowStr}`
+        );
+        window.setTimeout(() => setSavedNotice(null), 5000);
         setPosts((prev) => {
           const exists = prev.some((p) => p.id === saved.id);
           const next = exists ? prev.map((p) => (p.id === saved.id ? saved : p)) : [saved, ...prev];
@@ -383,28 +404,53 @@ export const BlogWorkspace: React.FC<Props> = ({
     [activeView, blogConfig.siteUrl, editor, onToast, selectedCats, status, title]
   );
 
-  const handleDeletePost = useCallback(async () => {
+  const requestDeletePost = useCallback(() => {
     if (activeView.kind !== 'post' || activeView.id === 'new') return;
-    if (!window.confirm(`确定将「${title || '此文章'}」移入博客回收站吗？`)) return;
+    setConfirmDelete({ kind: 'post', id: activeView.id, title: title || '此文章' });
+  }, [activeView, title]);
+
+  const executeConfirmedDelete = useCallback(async () => {
+    if (!confirmDelete) return;
+    const target = confirmDelete;
+    setConfirmDelete(null);
+    if (target.kind === 'post') {
+      try {
+        await api.deleteBlogPost(target.id, 'post');
+        setPosts((prev) => {
+          const next = prev.filter((p) => p.id !== target.id);
+          if (blogMemoryCache.siteUrl === blogConfig.siteUrl) blogMemoryCache.posts = next;
+          return next;
+        });
+        setActiveView({ kind: 'welcome' });
+        setTitle('');
+        setPostLink('');
+        loadingContentRef.current = true;
+        editor?.commands.setContent('');
+        loadingContentRef.current = false;
+        setDirty(false);
+        onToast('已移入 WordPress 回收站');
+      } catch (err: any) {
+        onToast(`删除失败：${err?.message || '未知错误'}`);
+      }
+      return;
+    }
     try {
-      await api.deleteBlogPost(activeView.id, 'post');
-      setPosts((prev) => {
-        const next = prev.filter((p) => p.id !== activeView.id);
-        if (blogMemoryCache.siteUrl === blogConfig.siteUrl) blogMemoryCache.posts = next;
+      await api.deleteBlogPost(target.item.id, 'shuoshuo');
+      setShuoshuos((prev) => {
+        const next = prev.filter((x) => x.id !== target.item.id);
+        if (blogMemoryCache.siteUrl === blogConfig.siteUrl) blogMemoryCache.shuoshuos = next;
         return next;
       });
-      setActiveView({ kind: 'welcome' });
-      setTitle('');
-      setPostLink('');
-      loadingContentRef.current = true;
-      editor?.commands.setContent('');
-      loadingContentRef.current = false;
-      setDirty(false);
-      onToast('已移入 WordPress 回收站');
+      if (ssEditId === target.item.id) {
+        setSsEditId(null);
+        setSsText('');
+        setSsImages([]);
+      }
+      onToast('说说已移入回收站');
     } catch (err: any) {
       onToast(`删除失败：${err?.message || '未知错误'}`);
     }
-  }, [activeView, blogConfig.siteUrl, editor, onToast, title]);
+  }, [blogConfig.siteUrl, confirmDelete, editor, onToast, ssEditId]);
 
   const handleUploadSsImages = async (files: File[]) => {
     setSsUploading(true);
@@ -459,24 +505,8 @@ export const BlogWorkspace: React.FC<Props> = ({
     }
   };
 
-  const handleDeleteShuoshuo = async (item: BlogPost) => {
-    if (!window.confirm('确定将这条说说移入回收站吗？')) return;
-    try {
-      await api.deleteBlogPost(item.id, 'shuoshuo');
-      setShuoshuos((prev) => {
-        const next = prev.filter((x) => x.id !== item.id);
-        if (blogMemoryCache.siteUrl === blogConfig.siteUrl) blogMemoryCache.shuoshuos = next;
-        return next;
-      });
-      if (ssEditId === item.id) {
-        setSsEditId(null);
-        setSsText('');
-        setSsImages([]);
-      }
-      onToast('说说已移入回收站');
-    } catch (err: any) {
-      onToast(`删除失败：${err?.message || '未知错误'}`);
-    }
+  const handleDeleteShuoshuo = (item: BlogPost) => {
+    setConfirmDelete({ kind: 'shuoshuo', item });
   };
 
   const filteredPosts = useMemo(() => {
@@ -955,7 +985,7 @@ export const BlogWorkspace: React.FC<Props> = ({
                     <div className="ss-composer-btns">
                       <button
                         type="button"
-                        className="btn-secondary blog-act-btn"
+                        className="blog-tb-pill"
                         disabled={ssSaving}
                         onClick={() => void handlePublishShuoshuo('draft')}
                       >
@@ -963,12 +993,12 @@ export const BlogWorkspace: React.FC<Props> = ({
                       </button>
                       <button
                         type="button"
-                        className="btn-primary blog-act-btn"
+                        className="blog-tb-pill is-primary"
                         disabled={ssSaving || (!ssText.trim() && ssImages.length === 0)}
                         onClick={() => void handlePublishShuoshuo('publish')}
                       >
-                        {ssSaving ? <Loader2 size={13} className="spin" /> : <Send size={13} />}
-                        <span>{ssEditId ? '保存修改' : '发布说说'}</span>
+                        {ssSaving ? <Loader2 size={12} className="spin" /> : <Send size={12} />}
+                        <span>{ssEditId ? '保存' : '发布'}</span>
                       </button>
                     </div>
                   </div>
@@ -1032,14 +1062,26 @@ export const BlogWorkspace: React.FC<Props> = ({
           <div className="blog-editor-shell">
             <div className="blog-toolbar">
               <div className="blog-fmt-group">
-                <button type="button" title="二级标题" className={editor?.isActive('heading', { level: 2 }) ? 'active' : ''} onClick={() => editor?.chain().focus().toggleHeading({ level: 2 }).run()}><Heading2 size={15} /></button>
-                <button type="button" title="三级标题" className={editor?.isActive('heading', { level: 3 }) ? 'active' : ''} onClick={() => editor?.chain().focus().toggleHeading({ level: 3 }).run()}><Heading3 size={15} /></button>
-                <button type="button" title="加粗" className={editor?.isActive('bold') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleBold().run()}><Bold size={15} /></button>
-                <button type="button" title="斜体" className={editor?.isActive('italic') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleItalic().run()}><Italic size={15} /></button>
-                <button type="button" title="无序列表" className={editor?.isActive('bulletList') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleBulletList().run()}><List size={15} /></button>
-                <button type="button" title="有序列表" className={editor?.isActive('orderedList') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleOrderedList().run()}><ListOrdered size={15} /></button>
-                <button type="button" title="引用" className={editor?.isActive('blockquote') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleBlockquote().run()}><Quote size={15} /></button>
-                <button type="button" title="上传图片到博客" onClick={() => fileInputRef.current?.click()}><ImagePlus size={15} /></button>
+                <button type="button" title="撤销" disabled={!editor?.can().undo()} onClick={() => editor?.chain().focus().undo().run()}><Undo2 size={14} /></button>
+                <button type="button" title="重做" disabled={!editor?.can().redo()} onClick={() => editor?.chain().focus().redo().run()}><Redo2 size={14} /></button>
+                <span className="blog-tb-sep" />
+                <button type="button" title="二级标题 (H2)" className={editor?.isActive('heading', { level: 2 }) ? 'active' : ''} onClick={() => editor?.chain().focus().toggleHeading({ level: 2 }).run()}><Heading2 size={14} /></button>
+                <button type="button" title="三级标题 (H3)" className={editor?.isActive('heading', { level: 3 }) ? 'active' : ''} onClick={() => editor?.chain().focus().toggleHeading({ level: 3 }).run()}><Heading3 size={14} /></button>
+                <span className="blog-tb-sep" />
+                <button type="button" title="加粗" className={editor?.isActive('bold') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleBold().run()}><Bold size={14} /></button>
+                <button type="button" title="斜体" className={editor?.isActive('italic') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleItalic().run()}><Italic size={14} /></button>
+                <button type="button" title="下划线" className={editor?.isActive('underline') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleUnderline().run()}><UnderlineIcon size={14} /></button>
+                <button type="button" title="删除线" className={editor?.isActive('strike') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleStrike().run()}><Strikethrough size={14} /></button>
+                <button type="button" title="行内代码" className={editor?.isActive('code') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleCode().run()}><Code size={14} /></button>
+                <button type="button" title="荧光高亮" className={editor?.isActive('highlight') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleHighlight({ color: '#fef08a' }).run()}><Highlighter size={14} /></button>
+                <button type="button" title="清除格式" onClick={() => editor?.chain().focus().unsetAllMarks().clearNodes().run()}><RemoveFormatting size={14} /></button>
+                <span className="blog-tb-sep" />
+                <button type="button" title="无序列表" className={editor?.isActive('bulletList') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleBulletList().run()}><List size={14} /></button>
+                <button type="button" title="有序列表" className={editor?.isActive('orderedList') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleOrderedList().run()}><ListOrdered size={14} /></button>
+                <button type="button" title="引用" className={editor?.isActive('blockquote') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleBlockquote().run()}><Quote size={14} /></button>
+                <button type="button" title="分割线" onClick={() => editor?.chain().focus().setHorizontalRule().run()}><Minus size={14} /></button>
+                <span className="blog-tb-sep" />
+                <button type="button" title="上传图片到博客" onClick={() => fileInputRef.current?.click()}><ImagePlus size={14} /></button>
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -1055,43 +1097,48 @@ export const BlogWorkspace: React.FC<Props> = ({
               </div>
 
               <div className="blog-action-group">
+                {savedNotice && (
+                  <span className="blog-saved-flash">
+                    <Check size={12} />
+                    {savedNotice}
+                  </span>
+                )}
                 {postLink && window.desktopBridge?.openExternalUrl && (
                   <button
                     type="button"
-                    className="btn-secondary blog-act-btn"
-                    title="在浏览器打开文章"
+                    className="blog-tb-ico"
+                    title="在浏览器中查看线上文章"
                     onClick={() => void window.desktopBridge!.openExternalUrl(postLink)}
                   >
-                    <ExternalLink size={13} />
-                    查看
+                    <ExternalLink size={14} />
                   </button>
                 )}
                 {activeView.id !== 'new' && (
                   <button
                     type="button"
-                    className="btn-secondary blog-act-btn is-danger-ico"
+                    className="blog-tb-ico is-danger"
                     title="移入 WordPress 回收站"
-                    onClick={() => void handleDeletePost()}
+                    onClick={requestDeletePost}
                   >
-                    <Trash2 size={13} />
+                    <Trash2 size={14} />
                   </button>
                 )}
                 <button
                   type="button"
-                  className="btn-secondary blog-act-btn"
+                  className="blog-tb-pill"
                   disabled={saving}
                   onClick={() => void handleSavePost('draft')}
                 >
-                  存为草稿
+                  存稿
                 </button>
                 <button
                   type="button"
-                  className="btn-primary blog-act-btn"
+                  className="blog-tb-pill is-primary"
                   disabled={saving}
                   onClick={() => void handleSavePost('publish')}
                 >
-                  {saving ? <Loader2 size={13} className="spin" /> : <Send size={13} />}
-                  <span>{status === 'publish' && activeView.id !== 'new' ? '更新发布' : '发布文章'}</span>
+                  {saving ? <Loader2 size={12} className="spin" /> : <Send size={12} />}
+                  <span>{status === 'publish' && activeView.id !== 'new' ? '更新' : '发布'}</span>
                 </button>
               </div>
             </div>
@@ -1140,6 +1187,40 @@ export const BlogWorkspace: React.FC<Props> = ({
           </div>
         )}
       </main>
+
+      {confirmDelete && (
+        <div
+          className="blog-confirm-backdrop"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setConfirmDelete(null)}
+        >
+          <div className="blog-confirm-card" onClick={(e) => e.stopPropagation()}>
+            <div className="blog-confirm-title">确认移入回收站？</div>
+            <div className="blog-confirm-desc">
+              {confirmDelete.kind === 'post'
+                ? `即将将文章「${confirmDelete.title}」移入 WordPress 回收站，之后仍可在网站后台恢复。`
+                : `即将将这条说说移入 WordPress 回收站，之后仍可在网站后台恢复。`}
+            </div>
+            <div className="blog-confirm-actions">
+              <button
+                type="button"
+                className="blog-tb-pill"
+                onClick={() => setConfirmDelete(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="blog-tb-pill is-danger-fill"
+                onClick={() => void executeConfirmedDelete()}
+              >
+                移入回收站
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

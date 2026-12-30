@@ -590,7 +590,7 @@ function registerIpc() {
   });
 
   ipcMain.handle('notebook:openExternalUrl', async (_e, url) => {
-    if (typeof url === 'string' && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?/i.test(url)) {
+    if (typeof url === 'string' && /^https?:\/\//i.test(url)) {
       await shell.openExternal(url);
       return { ok: true };
     }
