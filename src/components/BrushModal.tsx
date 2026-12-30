@@ -1444,10 +1444,25 @@ export const BrushModal: React.FC<Props> = ({
         lastResizeRef.current.at = now;
       }
 
+      const syncArrowsFor = (movedEl: BrushElement) => {
+        for (const a of elementsRef.current) {
+          if (a.type !== 'arrow' && a.type !== 'line') continue;
+          if (a.startBinding?.elementId === movedEl.id) {
+            const pt = resolveBoundPoint(movedEl, a.startBinding);
+            if (pt) a.start = pt;
+          }
+          if (a.endBinding?.elementId === movedEl.id) {
+            const pt = resolveBoundPoint(movedEl, a.endBinding);
+            if (pt) a.end = pt;
+          }
+        }
+      };
+
       if (el.type === 'text') {
         const nextFs = clampFontSize((el.fontSize || 20) + fontDelta);
         el.fontSize = nextFs;
         setTextFontSize(nextFs);
+        syncArrowsFor(el);
         renderCanvas(true);
         renderMinimap();
         showCursorPreview('text', nextFs, clientX, clientY, el.color, el.isRainbow);
@@ -1455,6 +1470,7 @@ export const BrushModal: React.FC<Props> = ({
         const nextW = clampLineWidth(el.width + lineDelta);
         el.width = nextW;
         setLineWidth(nextW);
+        syncArrowsFor(el);
         renderCanvas(true);
         renderMinimap();
         showCursorPreview('brush', nextW, clientX, clientY, el.color, el.isRainbow);
@@ -1628,6 +1644,21 @@ export const BrushModal: React.FC<Props> = ({
           setCanvasSize(size);
           canvasSizeRef.current = size;
           elementsRef.current = Array.isArray(rec.elements) ? rec.elements : [];
+          // Auto-realign bound arrows to their target's current bounds on load (heals any previously drifted arrows)
+          const elById = new Map(elementsRef.current.map((item) => [item.id, item]));
+          for (const a of elementsRef.current) {
+            if (a.type !== 'arrow' && a.type !== 'line') continue;
+            if (a.startBinding) {
+              const tgt = elById.get(a.startBinding.elementId);
+              const pt = tgt ? resolveBoundPoint(tgt, a.startBinding) : null;
+              if (pt) a.start = pt;
+            }
+            if (a.endBinding) {
+              const tgt = elById.get(a.endBinding.elementId);
+              const pt = tgt ? resolveBoundPoint(tgt, a.endBinding) : null;
+              if (pt) a.end = pt;
+            }
+          }
           setElementCount(elementsRef.current.length);
           const maxNum = elementsRef.current
             .filter((e) => e.type === 'stepBadge')
