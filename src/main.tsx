@@ -1,0 +1,92 @@
+import React from 'react';
+import ReactDOM from 'react-dom/client';
+import { App } from './App';
+import './styles/app.css';
+
+interface ErrState {
+  error: Error | null;
+}
+
+class ErrorBoundary extends React.Component<{ children: React.ReactNode }, ErrState> {
+  state: ErrState = { error: null };
+
+  static getDerivedStateFromError(error: Error): ErrState {
+    return { error };
+  }
+
+  componentDidCatch(error: Error) {
+    console.error('[InkBrush ErrorBoundary]', error);
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div
+          style={{
+            minHeight: '100vh',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            background: '#15171c',
+            color: '#e6edf3',
+            padding: '24px',
+            fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif',
+          }}
+        >
+          <div
+            style={{
+              maxWidth: '560px',
+              width: '100%',
+              background: '#20242c',
+              border: '1px solid rgba(255,255,255,0.12)',
+              borderRadius: '12px',
+              padding: '22px 24px',
+            }}
+          >
+            <h2 style={{ margin: '0 0 10px', fontSize: '18px' }}>界面渲染遇到异常</h2>
+            <pre
+              style={{
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+                background: '#11141a',
+                padding: '12px',
+                borderRadius: '8px',
+                fontSize: '12px',
+                color: '#fca5a5',
+                margin: '0 0 14px',
+              }}
+            >
+              {this.state.error.message}
+              {'\n'}
+              {this.state.error.stack || ''}
+            </pre>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              style={{
+                padding: '8px 16px',
+                borderRadius: '7px',
+                border: 'none',
+                background: '#2563eb',
+                color: '#fff',
+                fontSize: '13px',
+                cursor: 'pointer',
+              }}
+            >
+              重新加载界面
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <ErrorBoundary>
+      <App />
+    </ErrorBoundary>
+  </React.StrictMode>
+);

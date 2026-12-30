@@ -1,0 +1,1102 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, screen, shell } = require('electron');
+const { NotebookDB, ALLOWED_IMAGE_EXT, MIME_MAP } = require('./db.cjs');
+const { createNotebookServer, listenWithFallback } = require('./server.cjs');
+
+let mainWindow = null;
+let server = null;
+let notebookDb = null;
+let activePort = 8899;
+
+function getDefaultDataDir() {
+  return path.join(app.getPath('userData'), 'data');
+}
+
+function getStorageConfigPath() {
+  return path.join(app.getPath('userData'), 'storage-config.json');
+}
+
+function normalizeDirPath(p) {
+  return path.resolve(String(p || '').trim());
+}
+
+function pathsEqual(a, b) {
+  if (!a || !b) return false;
+  const na = normalizeDirPath(a);
+  const nb = normalizeDirPath(b);
+  return process.platform === 'win32' ? na.toLowerCase() === nb.toLowerCase() : na === nb;
+}
+
+function isNestedPath(parent, child) {
+  const np = normalizeDirPath(parent);
+  const nc = normalizeDirPath(child);
+  const rel = path.relative(np, nc);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function loadStorageConfig() {
+  const cfgPath = getStorageConfigPath();
+  try {
+    if (!fs.existsSync(cfgPath)) return { dataDir: '', recentDirs: [] };
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    return {
+      dataDir: typeof parsed?.dataDir === 'string' && parsed.dataDir.trim() ? normalizeDirPath(parsed.dataDir) : '',
+      recentDirs: Array.isArray(parsed?.recentDirs)
+        ? parsed.recentDirs.filter((x) => typeof x === 'string' && x.trim()).map(normalizeDirPath)
+        : [],
+    };
+  } catch {
+    return { dataDir: '', recentDirs: [] };
+  }
+}
+
+function saveStorageConfig(cfg) {
+  const cfgPath = getStorageConfigPath();
+  fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+  const text = JSON.stringify(
+    {
+      dataDir: cfg.dataDir ? normalizeDirPath(cfg.dataDir) : '',
+      recentDirs: Array.isArray(cfg.recentDirs) ? cfg.recentDirs : [],
+      updatedAt: new Date().toISOString(),
+    },
+    null,
+    2
+  );
+  const tmpPath = `${cfgPath}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    fs.writeFileSync(tmpPath, text, 'utf8');
+    fs.renameSync(tmpPath, cfgPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    fs.writeFileSync(cfgPath, text, 'utf8');
+  }
+}
+
+function assertDirWritable(dir) {
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const probe = path.join(dir, `.sapphire-write-probe-${process.pid}-${Date.now()}`);
+    fs.writeFileSync(probe, 'ok', 'utf8');
+    fs.unlinkSync(probe);
+  } catch (err) {
+    const e = new Error(`目标目录不可写或无权限：${err && err.message ? err.message : dir}`);
+    e.status = 400;
+    throw e;
+  }
+}
+
+function copyDirRecursive(src, dest) {
+  if (!fs.existsSync(src)) return;
+  fs.mkdirSync(dest, { recursive: true });
+  fs.cpSync(src, dest, { recursive: true, force: true });
+}
+
+function getFileSizeSafe(fp) {
+  try {
+    const st = fs.statSync(fp);
+    return st.isFile() ? st.size : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function getDirSizeSafe(dir) {
+  let total = 0;
+  try {
+    if (!fs.existsSync(dir)) return 0;
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) total += getDirSizeSafe(full);
+      else if (entry.isFile()) total += getFileSizeSafe(full);
+    }
+  } catch {
+    return total;
+  }
+  return total;
+}
+
+function dedupeDirs(dirs, maxCount = 8) {
+  const out = [];
+  for (const d of dirs) {
+    if (!d || typeof d !== 'string' || !d.trim()) continue;
+    const norm = normalizeDirPath(d);
+    if (!out.some((x) => pathsEqual(x, norm))) {
+      out.push(norm);
+    }
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+function getDataDir() {
+  if (process.env.INKBRUSH_DATA_DIR) {
+    return path.resolve(process.env.INKBRUSH_DATA_DIR);
+  }
+  const cfg = loadStorageConfig();
+  if (cfg.dataDir) {
+    try {
+      fs.mkdirSync(cfg.dataDir, { recursive: true });
+      return cfg.dataDir;
+    } catch (err) {
+      console.error('[Sapphire] Saved dataDir unavailable, falling back to default:', err);
+    }
+  }
+  return getDefaultDataDir();
+}
+
+let isSwitchingStorage = false;
+
+function buildStorageController() {
+  const getStorageInfo = () => {
+    const defaultDir = normalizeDirPath(getDefaultDataDir());
+    const currentDir = normalizeDirPath(notebookDb ? notebookDb.dataDir : getDataDir());
+    const cfg = loadStorageConfig();
+    const defaultHasDb = (() => {
+      try {
+        return fs.existsSync(defaultDir) && fs.existsSync(path.join(defaultDir, 'user_notes.db'));
+      } catch {
+        return false;
+      }
+    })();
+    const merged = dedupeDirs(
+      [currentDir, ...cfg.recentDirs, ...(pathsEqual(defaultDir, currentDir) || defaultHasDb ? [defaultDir] : [])],
+      8
+    );
+    const recentDirs = merged.map((dir) => {
+      let exists = false;
+      let hasDb = false;
+      try {
+        exists = fs.existsSync(dir) && fs.statSync(dir).isDirectory();
+        if (exists) hasDb = fs.existsSync(path.join(dir, 'user_notes.db'));
+      } catch {
+        exists = false;
+      }
+      return {
+        path: dir,
+        exists,
+        hasDb,
+        isDefault: pathsEqual(dir, defaultDir),
+        isCurrent: pathsEqual(dir, currentDir),
+      };
+    });
+    const dbBytes =
+      getFileSizeSafe(path.join(currentDir, 'user_notes.db')) +
+      getFileSizeSafe(path.join(currentDir, 'user_notes.db-wal')) +
+      getFileSizeSafe(path.join(currentDir, 'user_notes.db-shm'));
+    const imagesBytes = getDirSizeSafe(path.join(currentDir, 'note_images'));
+    const backupsBytes = getDirSizeSafe(path.join(currentDir, 'backups'));
+    const totalBytes = dbBytes + imagesBytes + backupsBytes;
+
+    return {
+      dataDir: currentDir,
+      defaultDataDir: defaultDir,
+      isDefault: pathsEqual(currentDir, defaultDir),
+      stats: {
+        totalBytes,
+        dbBytes,
+        imagesBytes,
+        backupsBytes,
+      },
+      recentDirs,
+    };
+  };
+
+  const persistRecent = (activeDir, extraDir) => {
+    const defaultDir = normalizeDirPath(getDefaultDataDir());
+    const cfg = loadStorageConfig();
+    const recentDirs = dedupeDirs([activeDir, extraDir, ...cfg.recentDirs, defaultDir], 8);
+    saveStorageConfig({
+      dataDir: pathsEqual(activeDir, defaultDir) ? '' : activeDir,
+      recentDirs,
+    });
+  };
+
+  const ensureNotBusy = () => {
+    if (isSwitchingStorage) {
+      const err = new Error('正在切换或迁移数据库，请稍候...');
+      err.status = 409;
+      throw err;
+    }
+  };
+
+  const migrateDataDir = async (rawTargetDir) => {
+    ensureNotBusy();
+    if (!rawTargetDir || typeof rawTargetDir !== 'string' || !rawTargetDir.trim()) {
+      const err = new Error('请选择有效的目标文件夹');
+      err.status = 400;
+      throw err;
+    }
+    const targetDir = normalizeDirPath(rawTargetDir);
+    const oldDir = normalizeDirPath(notebookDb.dataDir);
+    if (pathsEqual(targetDir, oldDir)) {
+      const err = new Error('目标目录与当前目录相同');
+      err.status = 400;
+      throw err;
+    }
+    if (isNestedPath(oldDir, targetDir) || isNestedPath(targetDir, oldDir)) {
+      const err = new Error('目标目录不能与当前数据目录存在嵌套包含关系');
+      err.status = 400;
+      throw err;
+    }
+    if (fs.existsSync(path.join(targetDir, 'user_notes.db'))) {
+      const err = new Error(
+        '所选目录已存在 user_notes.db 笔记库，为防覆盖已有数据，请选择空白目录，或改用「新建 / 切换笔记库」'
+      );
+      err.status = 409;
+      throw err;
+    }
+
+    assertDirWritable(targetDir);
+
+    isSwitchingStorage = true;
+    let closedOld = false;
+    let nextDb = null;
+    try {
+      notebookDb.close();
+      closedOld = true;
+
+      const srcDb = path.join(oldDir, 'user_notes.db');
+      const dstDb = path.join(targetDir, 'user_notes.db');
+      if (fs.existsSync(srcDb)) {
+        fs.copyFileSync(srcDb, dstDb);
+        const srcSize = fs.statSync(srcDb).size;
+        const dstSize = fs.statSync(dstDb).size;
+        if (srcSize !== dstSize) {
+          throw new Error(`数据库文件校验失败（源 ${srcSize} B / 目标 ${dstSize} B）`);
+        }
+      }
+      copyDirRecursive(path.join(oldDir, 'note_images'), path.join(targetDir, 'note_images'));
+      copyDirRecursive(path.join(oldDir, 'backups'), path.join(targetDir, 'backups'));
+
+      nextDb = new NotebookDB(targetDir);
+      nextDb.listFolders();
+      nextDb.getSettings();
+
+      notebookDb = nextDb;
+      persistRecent(targetDir, oldDir);
+      console.log(`[Sapphire] Migrated data directory: ${oldDir} -> ${targetDir}`);
+      return {
+        ok: true,
+        mode: 'migrate',
+        previousDir: oldDir,
+        dataDir: targetDir,
+        storage: getStorageInfo(),
+      };
+    } catch (err) {
+      if (nextDb) {
+        try {
+          nextDb.close();
+        } catch {
+          // ignore
+        }
+      }
+      if (closedOld) {
+        try {
+          notebookDb = new NotebookDB(oldDir);
+        } catch (reopenErr) {
+          console.error('[Sapphire] Failed to rollback to old DB:', reopenErr);
+        }
+      }
+      throw err;
+    } finally {
+      isSwitchingStorage = false;
+    }
+  };
+
+  const switchDataDir = async (rawTargetDir) => {
+    ensureNotBusy();
+    if (!rawTargetDir || typeof rawTargetDir !== 'string' || !rawTargetDir.trim()) {
+      const err = new Error('请选择有效的目标文件夹');
+      err.status = 400;
+      throw err;
+    }
+    const targetDir = normalizeDirPath(rawTargetDir);
+    const oldDir = normalizeDirPath(notebookDb.dataDir);
+    if (pathsEqual(targetDir, oldDir)) {
+      const err = new Error('当前已经在使用该目录');
+      err.status = 400;
+      throw err;
+    }
+
+    assertDirWritable(targetDir);
+
+    const isExisting = fs.existsSync(path.join(targetDir, 'user_notes.db'));
+    let initialSettings = null;
+    if (!isExisting) {
+      const curSettings = notebookDb.getSettings();
+      initialSettings = {
+        theme: curSettings.theme,
+        lastLightTheme: curSettings.lastLightTheme,
+        lastDarkTheme: curSettings.lastDarkTheme,
+        zoom: curSettings.zoom,
+        imageSize: curSettings.imageSize,
+        ai: curSettings.ai,
+      };
+    }
+
+    isSwitchingStorage = true;
+    let closedOld = false;
+    let nextDb = null;
+    try {
+      notebookDb.close();
+      closedOld = true;
+
+      nextDb = new NotebookDB(
+        targetDir,
+        isExisting ? {} : { skipWelcomeSeed: true, initialSettings }
+      );
+      nextDb.listFolders();
+      nextDb.getSettings();
+
+      notebookDb = nextDb;
+      persistRecent(targetDir, oldDir);
+      console.log(
+        `[Sapphire] Switched data directory (${isExisting ? 'open' : 'create'}): ${oldDir} -> ${targetDir}`
+      );
+      return {
+        ok: true,
+        mode: isExisting ? 'open' : 'create',
+        previousDir: oldDir,
+        dataDir: targetDir,
+        storage: getStorageInfo(),
+      };
+    } catch (err) {
+      if (nextDb) {
+        try {
+          nextDb.close();
+        } catch {
+          // ignore
+        }
+      }
+      if (closedOld) {
+        try {
+          notebookDb = new NotebookDB(oldDir);
+        } catch (reopenErr) {
+          console.error('[Sapphire] Failed to rollback to old DB:', reopenErr);
+        }
+      }
+      throw err;
+    } finally {
+      isSwitchingStorage = false;
+    }
+  };
+
+  const removeRecentDir = (rawTargetDir) => {
+    if (!rawTargetDir || typeof rawTargetDir !== 'string' || !rawTargetDir.trim()) {
+      const err = new Error('缺少目录路径');
+      err.status = 400;
+      throw err;
+    }
+    const targetDir = normalizeDirPath(rawTargetDir);
+    const currentDir = normalizeDirPath(notebookDb.dataDir);
+    if (pathsEqual(targetDir, currentDir)) {
+      const err = new Error('不能移除当前正在使用的目录');
+      err.status = 400;
+      throw err;
+    }
+    const cfg = loadStorageConfig();
+    const filtered = cfg.recentDirs.filter((d) => !pathsEqual(d, targetDir));
+    saveStorageConfig({
+      dataDir: cfg.dataDir,
+      recentDirs: filtered,
+    });
+    return {
+      ok: true,
+      storage: getStorageInfo(),
+    };
+  };
+
+  return {
+    getDb: () => notebookDb,
+    getStorageInfo,
+    migrateDataDir,
+    switchDataDir,
+    removeRecentDir,
+  };
+}
+
+function getDistDir() {
+  return path.join(__dirname, '..', 'dist');
+}
+
+function safeFileSlug(name) {
+  return String(name || 'note')
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    .trim()
+    .slice(0, 80) || 'note';
+}
+
+function registerIpc() {
+  ipcMain.handle('notebook:getServerInfo', () => ({
+    port: activePort,
+    origin: `http://127.0.0.1:${activePort}`,
+    dataDir: notebookDb ? notebookDb.dataDir : getDataDir(),
+  }));
+
+  ipcMain.handle('notebook:openMdDialog', async () => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: '打开 Markdown / 文本文档',
+      properties: ['openFile'],
+      filters: [
+        { name: 'Markdown / 文本文档', extensions: ['md', 'markdown', 'mdown', 'txt'] },
+        { name: '所有文件', extensions: ['*'] },
+      ],
+    });
+    if (res.canceled || res.filePaths.length === 0) return null;
+    const fp = res.filePaths[0];
+    const content = fs.readFileSync(fp, 'utf8');
+    return {
+      filePath: path.resolve(fp),
+      fileName: path.basename(fp),
+      baseDir: path.dirname(path.resolve(fp)),
+      content,
+    };
+  });
+
+  ipcMain.handle('notebook:selectImagesDialog', async () => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: '选择图片插入笔记',
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: '图片文件', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'] },
+      ],
+    });
+    if (res.canceled || res.filePaths.length === 0) return [];
+    const results = [];
+    for (const fp of res.filePaths) {
+      const ext = path.extname(fp).toLowerCase();
+      if (!ALLOWED_IMAGE_EXT.has(ext)) continue;
+      const buf = fs.readFileSync(fp);
+      const saved = notebookDb.saveImageBuffer({
+        buffer: buf,
+        originalName: path.basename(fp),
+        mime: MIME_MAP[ext] || 'image/png',
+        ownerId: 'dialog_upload',
+      });
+      results.push(saved);
+    }
+    return results;
+  });
+
+  ipcMain.handle('notebook:saveMarkdownExport', async (_e, { defaultName, markdown, imageNames = [] }) => {
+    const slug = safeFileSlug(defaultName);
+    const res = await dialog.showSaveDialog(mainWindow, {
+      title: '导出为 Markdown（含图片目录）',
+      defaultPath: `${slug}.md`,
+      filters: [{ name: 'Markdown 文档', extensions: ['md'] }],
+    });
+    if (res.canceled || !res.filePath) return { canceled: true };
+
+    const outPath = res.filePath;
+    const outDir = path.dirname(outPath);
+    const baseName = path.basename(outPath, path.extname(outPath));
+    let finalMd = String(markdown || '');
+
+    if (Array.isArray(imageNames) && imageNames.length > 0) {
+      const assetsFolderName = `${baseName}_assets`;
+      const assetsDir = path.join(outDir, assetsFolderName);
+      let copiedAny = false;
+      for (const name of imageNames) {
+        const info = notebookDb.getImagePath(name);
+        if (!info) continue;
+        if (!copiedAny) {
+          fs.mkdirSync(assetsDir, { recursive: true });
+          copiedAny = true;
+        }
+        fs.copyFileSync(info.filePath, path.join(assetsDir, name));
+        // Replace relative /note-img/name or __NOTE_IMG__/name with assets path
+        const re = new RegExp(`(?:https?:\\/\\/(?:127\\.0\\.0\\.1|localhost)(?::\\d+)?)?\\/note-img\\/${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\?[^)\\s"']*)?`, 'g');
+        finalMd = finalMd.replace(re, `${assetsFolderName}/${name}`);
+      }
+    }
+
+    fs.writeFileSync(outPath, finalMd, 'utf8');
+    return { ok: true, filePath: outPath };
+  });
+
+  ipcMain.handle('notebook:saveHtmlExport', async (_e, { defaultName, htmlBody, title, imageSize, createdAt, updatedAt }) => {
+    const slug = safeFileSlug(defaultName);
+    const res = await dialog.showSaveDialog(mainWindow, {
+      title: '导出为独立 HTML（图片已内嵌）',
+      defaultPath: `${slug}.html`,
+      filters: [{ name: 'HTML 网页文档', extensions: ['html'] }],
+    });
+    if (res.canceled || !res.filePath) return { canceled: true };
+
+    const embedded = embedImagesAsDataUrls(String(htmlBody || ''));
+    const fullHtml = buildStandaloneHtml(title || slug, embedded, {
+      imageSize,
+      createdAt,
+      updatedAt,
+      isPdf: false,
+    });
+    fs.writeFileSync(res.filePath, fullHtml, 'utf8');
+    return { ok: true, filePath: res.filePath };
+  });
+
+  ipcMain.handle('notebook:exportPdf', async (_e, { defaultName, htmlBody, title, imageSize, createdAt, updatedAt }) => {
+    const slug = safeFileSlug(defaultName);
+    const res = await dialog.showSaveDialog(mainWindow, {
+      title: '导出为 PDF',
+      defaultPath: `${slug}.pdf`,
+      filters: [{ name: 'PDF 文档', extensions: ['pdf'] }],
+    });
+    if (res.canceled || !res.filePath) return { canceled: true };
+
+    const embedded = embedImagesAsDataUrls(String(htmlBody || ''));
+    const fullHtml = buildStandaloneHtml(title || slug, embedded, {
+      imageSize,
+      createdAt,
+      updatedAt,
+      isPdf: true,
+    });
+
+    const pdfWin = new BrowserWindow({
+      width: 1128,
+      height: 900,
+      show: false,
+      webPreferences: { offscreen: false, contextIsolation: true },
+    });
+    try {
+      await pdfWin.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(fullHtml)}`);
+      const pdfBuf = await pdfWin.webContents.printToPDF({
+        printBackground: true,
+        scale: 0.65,
+        margins: { top: 0.4, bottom: 0.4, left: 0.35, right: 0.35 },
+        pageSize: 'A4',
+      });
+      fs.writeFileSync(res.filePath, pdfBuf);
+      return { ok: true, filePath: res.filePath };
+    } finally {
+      pdfWin.destroy();
+    }
+  });
+
+  ipcMain.handle('notebook:openExternalUrl', async (_e, url) => {
+    if (typeof url === 'string' && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?/i.test(url)) {
+      await shell.openExternal(url);
+      return { ok: true };
+    }
+    return { ok: false };
+  });
+
+  ipcMain.handle('notebook:showDataFolder', () => {
+    if (notebookDb) shell.openPath(notebookDb.dataDir);
+    return { ok: true };
+  });
+
+  ipcMain.handle('notebook:openFolder', async (_e, rawDir) => {
+    if (!rawDir || typeof rawDir !== 'string' || !rawDir.trim()) {
+      return { ok: false, error: '无效的目录路径' };
+    }
+    const targetDir = normalizeDirPath(rawDir);
+    try {
+      if (!fs.existsSync(targetDir) || !fs.statSync(targetDir).isDirectory()) {
+        return { ok: false, error: '目录不存在' };
+      }
+      const errMsg = await shell.openPath(targetDir);
+      return errMsg ? { ok: false, error: errMsg } : { ok: true };
+    } catch (err) {
+      return { ok: false, error: err && err.message ? err.message : '打开目录失败' };
+    }
+  });
+
+  ipcMain.handle('notebook:trashDirectory', async (_e, rawDir) => {
+    if (!rawDir || typeof rawDir !== 'string' || !rawDir.trim()) {
+      return { ok: false, error: '无效的目录路径' };
+    }
+    const targetDir = normalizeDirPath(rawDir);
+    const currentDir = normalizeDirPath(notebookDb ? notebookDb.dataDir : getDataDir());
+    const defaultDir = normalizeDirPath(getDefaultDataDir());
+    if (pathsEqual(targetDir, currentDir)) {
+      return { ok: false, error: '不能删除当前正在使用的笔记库' };
+    }
+    if (isNestedPath(currentDir, targetDir) || isNestedPath(targetDir, currentDir)) {
+      return { ok: false, error: '目标目录与当前笔记库存在嵌套关系，已拦截' };
+    }
+    const cfg = loadStorageConfig();
+    const allowed =
+      pathsEqual(targetDir, defaultDir) ||
+      cfg.recentDirs.some((d) => pathsEqual(d, targetDir));
+    if (!allowed) {
+      return { ok: false, error: '仅允许将「最近使用的笔记库」中的目录移到废纸篓' };
+    }
+    try {
+      if (!fs.existsSync(targetDir) || !fs.statSync(targetDir).isDirectory()) {
+        return { ok: false, error: '目录不存在' };
+      }
+      await shell.trashItem(targetDir);
+      saveStorageConfig({
+        dataDir: cfg.dataDir,
+        recentDirs: cfg.recentDirs.filter((d) => !pathsEqual(d, targetDir)),
+      });
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err && err.message ? err.message : '移到废纸篓失败' };
+    }
+  });
+
+  ipcMain.handle('notebook:pickDirectoryDialog', async (_e, opts = {}) => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: opts.title || '选择笔记库保存目录',
+      defaultPath: opts.defaultPath || (notebookDb ? notebookDb.dataDir : getDefaultDataDir()),
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || res.filePaths.length === 0) return { canceled: true };
+    return { canceled: false, dirPath: path.resolve(res.filePaths[0]) };
+  });
+
+  ipcMain.handle('notebook:nativeUndo', (e) => {
+    if (e.sender && !e.sender.isDestroyed()) e.sender.undo();
+  });
+
+  ipcMain.handle('notebook:nativeRedo', (e) => {
+    if (e.sender && !e.sender.isDestroyed()) e.sender.redo();
+  });
+}
+
+function embedImagesAsDataUrls(html) {
+  return html.replace(
+    /(?:https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?)?\/note-img\/([a-zA-Z0-9._-]+)(?:\?[^"'\s>]*)?/g,
+    (full, fileName) => {
+      const info = notebookDb.getImagePath(fileName);
+      if (!info) return full;
+      const buf = fs.readFileSync(info.filePath);
+      return `data:${info.mime};base64,${buf.toString('base64')}`;
+    }
+  );
+}
+
+function formatExportDateTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function applyCustomImageWidths(html) {
+  return html.replace(/<img\b([^>]*?)\bdata-width="(\d+)"([^>]*)>/gi, (full, before, w, after) => {
+    const num = Math.max(40, Math.min(1400, Number(w) || 0));
+    if (!num) return full;
+    const styleRule = `width: min(100%, ${num}px); max-width: 100%; height: auto; max-height: none;`;
+    const merged = `${before} data-width="${num}" ${after}`;
+    if (/\bstyle="/i.test(merged)) {
+      return `<img${merged.replace(/\bstyle="([^"]*)"/i, `style="$1; ${styleRule}"`)}>`;
+    }
+    return `<img${merged} style="${styleRule}">`;
+  });
+}
+
+function buildStandaloneHtml(title, bodyHtml, opts = {}) {
+  const escTitle = String(title || '').replace(/[<>&"]/g, (c) =>
+    ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c])
+  );
+  const sizePreset =
+    opts.imageSize === 'small' || opts.imageSize === 'large' ? opts.imageSize : 'medium';
+  const createdStr = formatExportDateTime(opts.createdAt);
+  const updatedStr = formatExportDateTime(opts.updatedAt);
+  const metaHtml =
+    createdStr || updatedStr
+      ? `<div class="doc-meta">${createdStr ? `<span>创建 ${createdStr}</span>` : ''}${createdStr && updatedStr ? '<span>·</span>' : ''}${updatedStr ? `<span>更新 ${updatedStr}</span>` : ''}</div>`
+      : '';
+  const processedBody = applyCustomImageWidths(String(bodyHtml || ''));
+
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>${escTitle}</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    width: ${opts.isPdf ? '1116px' : 'auto'};
+    max-width: ${opts.isPdf ? '1116px' : '1080px'};
+    margin: ${opts.isPdf ? '0 auto' : '36px auto'};
+    padding: ${opts.isPdf ? '0 0 16px' : '0 24px 60px'};
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 15px;
+    line-height: 1.72;
+    color: #1f2328;
+    background: #fff;
+  }
+  .doc-header {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 16px;
+    margin: 0 0 18px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid #e5e7eb;
+  }
+  h1.doc-title {
+    font-size: 28px;
+    line-height: 1.3;
+    margin: 0;
+    flex: 1;
+    min-width: 0;
+  }
+  .doc-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    font-size: 12px;
+    color: #6b7280;
+    opacity: 0.78;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  h1, h2, h3, h4 { margin: 1.2em 0 0.5em; line-height: 1.35; break-after: avoid; }
+  p { margin: 0.55em 0; }
+  img {
+    display: inline-block;
+    vertical-align: top;
+    width: auto;
+    height: auto;
+    max-width: 100%;
+    object-fit: contain;
+    margin: 4px 4px 4px 0;
+    border-radius: 6px;
+    border: 1px solid #e5e7eb;
+    page-break-inside: avoid;
+    break-inside: avoid;
+  }
+  body.img-size-small img:not([data-width]) { max-width: min(100%, 280px); max-height: 180px; }
+  body.img-size-medium img:not([data-width]) { max-width: min(100%, 410px); max-height: 260px; }
+  body.img-size-large img:not([data-width]) { max-width: min(100%, 760px); max-height: 480px; }
+  blockquote { margin: 0.8em 0; padding: 6px 14px; border-left: 4px solid #3b82f6; background: #f8fafc; color: #475569; break-inside: avoid; }
+  code { background: #f1f5f9; padding: 2px 5px; border-radius: 4px; font-family: Consolas, Menlo, monospace; font-size: 0.9em; }
+  pre { background: #0f172a; color: #e2e8f0; padding: 14px; border-radius: 8px; overflow-x: auto; break-inside: avoid; }
+  pre code { background: none; color: inherit; padding: 0; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0; break-inside: avoid; }
+  th, td { border: 1px solid #cbd5e1; padding: 8px 10px; text-align: left; }
+  th { background: #f1f5f9; font-weight: 600; }
+  ul[data-type="taskList"] { list-style: none; padding-left: 4px; }
+  ul[data-type="taskList"] li { display: flex; align-items: flex-start; gap: 8px; }
+  mark { border-radius: 3px; padding: 0 2px; }
+</style>
+</head>
+<body class="img-size-${sizePreset}">
+  <div class="doc-header">
+    <h1 class="doc-title">${escTitle}</h1>
+    ${metaHtml}
+  </div>
+  ${processedBody}
+</body>
+</html>`;
+}
+
+const THEME_BG_MAP = {
+  light: '#f7f9fc',
+  dark: '#111318',
+  'sapphire-light': '#f7f9fc',
+  'notion-paper': '#f5f1e9',
+  'sage-mist': '#ebf2ec',
+  'rose-dawn': '#f4ede5',
+  'obsidian-dark': '#111318',
+  'nord-night': '#262b36',
+  'catppuccin-mocha': '#161513',
+  'tokyo-night': '#141724',
+};
+
+function getWindowStatePath() {
+  return path.join(app.getPath('userData'), 'window-state.json');
+}
+
+function loadWindowState() {
+  const defaults = { width: 1480, height: 900, isMaximized: false };
+  try {
+    const p = getWindowStatePath();
+    if (!fs.existsSync(p)) return defaults;
+    const raw = JSON.parse(fs.readFileSync(p, 'utf8'));
+    const width = Number.isFinite(raw.width) ? Math.max(960, Math.round(raw.width)) : defaults.width;
+    const height = Number.isFinite(raw.height) ? Math.max(620, Math.round(raw.height)) : defaults.height;
+    const state = { width, height, isMaximized: Boolean(raw.isMaximized) };
+    if (Number.isFinite(raw.x) && Number.isFinite(raw.y)) {
+      const rect = { x: Math.round(raw.x), y: Math.round(raw.y), width, height };
+      const disp = screen.getDisplayMatching(rect);
+      const wa = disp.workArea;
+      const visible =
+        rect.x + rect.width > wa.x + 80 &&
+        rect.x < wa.x + wa.width - 80 &&
+        rect.y + rect.height > wa.y + 80 &&
+        rect.y < wa.y + wa.height - 80;
+      if (visible) {
+        state.x = rect.x;
+        state.y = rect.y;
+      }
+    }
+    return state;
+  } catch {
+    return defaults;
+  }
+}
+
+function persistWindowState(win) {
+  if (!win || win.isDestroyed() || win.isFullScreen()) return;
+  try {
+    const isMaximized = win.isMaximized();
+    const bounds = isMaximized ? win.getNormalBounds() : win.getBounds();
+    fs.writeFileSync(
+      getWindowStatePath(),
+      JSON.stringify({ x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height, isMaximized }, null, 2),
+      'utf8'
+    );
+  } catch {
+    // ignore non-fatal window-state save failure
+  }
+}
+
+async function createWindow() {
+  const savedTheme = notebookDb ? notebookDb.getSettings().theme : 'system';
+  const fallbackBg = nativeTheme.shouldUseDarkColors ? '#111318' : '#f7f9fc';
+  const bgColor = THEME_BG_MAP[savedTheme] || fallbackBg;
+  const winState = loadWindowState();
+
+  mainWindow = new BrowserWindow({
+    width: winState.width,
+    height: winState.height,
+    ...(typeof winState.x === 'number' && typeof winState.y === 'number'
+      ? { x: winState.x, y: winState.y }
+      : {}),
+    minWidth: 960,
+    minHeight: 620,
+    show: false,
+    title: 'Sapphire',
+    icon: path.join(__dirname, 'assets', process.platform === 'darwin' ? 'sapphire-icon-mac.png' : 'sapphire-icon.png'),
+    backgroundColor: bgColor,
+    autoHideMenuBar: true,
+    ...(process.platform === 'darwin'
+      ? {
+          titleBarStyle: 'hiddenInset',
+          trafficLightPosition: { x: 14, y: 14 },
+        }
+      : {}),
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      spellcheck: false,
+    },
+  });
+
+  if (winState.isMaximized) {
+    mainWindow.maximize();
+  }
+
+  let winStateTimer = null;
+  const scheduleSaveWindowState = () => {
+    if (winStateTimer) clearTimeout(winStateTimer);
+    winStateTimer = setTimeout(() => persistWindowState(mainWindow), 300);
+  };
+  mainWindow.on('resize', scheduleSaveWindowState);
+  mainWindow.on('move', scheduleSaveWindowState);
+  mainWindow.on('close', () => {
+    if (winStateTimer) clearTimeout(winStateTimer);
+    persistWindowState(mainWindow);
+  });
+
+  if (process.platform === 'darwin') {
+    mainWindow.on('enter-full-screen', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('window:fullscreen', true);
+      }
+    });
+    mainWindow.on('leave-full-screen', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('window:fullscreen', false);
+      }
+    });
+  }
+
+  // Reveal window only after Chromium paints its first frame (prevents startup black flash)
+  let shown = false;
+  const showOnce = () => {
+    if (shown || !mainWindow || mainWindow.isDestroyed()) return;
+    shown = true;
+    mainWindow.show();
+  };
+  mainWindow.once('ready-to-show', showOnce);
+  const fallbackTimer = setTimeout(showOnce, 2500);
+  mainWindow.once('closed', () => clearTimeout(fallbackTimer));
+
+  const targetUrl =
+    process.env.ELECTRON_DEV === '1'
+      ? 'http://localhost:5173'
+      : `http://127.0.0.1:${activePort}`;
+
+  await mainWindow.loadURL(targetUrl);
+
+  mainWindow.webContents.on('will-prevent-unload', (event) => {
+    const choice = dialog.showMessageBoxSync(mainWindow, {
+      type: 'warning',
+      buttons: ['取消', '放弃未保存内容并关闭'],
+      defaultId: 0,
+      cancelId: 0,
+      title: '有未保存的绘图',
+      message: '当前有未保存的画板绘制内容',
+      detail: '直接关闭窗口或退出将会丢失未保存的内容。\n建议点击「取消」返回画板，再点击右上角「确定并插入 / 确定并更新」保存。',
+    });
+    if (choice === 1) {
+      event.preventDefault();
+    }
+  });
+
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) {
+      shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+}
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[Sapphire] Unhandled rejection:', reason);
+});
+process.on('uncaughtException', (err) => {
+  console.error('[Sapphire] Uncaught exception:', err);
+});
+
+function setupMacMenu() {
+  if (process.platform !== 'darwin') return;
+  const template = [
+    {
+      label: 'Sapphire',
+      submenu: [
+        { role: 'about', label: '关于 Sapphire' },
+        { type: 'separator' },
+        {
+          label: '设置…',
+          accelerator: 'Cmd+,',
+          click: () => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('menu:open-settings');
+            }
+          },
+        },
+        { type: 'separator' },
+        { role: 'hide', label: '隐藏 Sapphire' },
+        { role: 'hideOthers', label: '隐藏其他' },
+        { role: 'unhide', label: '显示全部' },
+        { type: 'separator' },
+        { role: 'quit', label: '退出 Sapphire' },
+      ],
+    },
+    {
+      label: '编辑',
+      submenu: [
+        {
+          label: '撤销',
+          accelerator: 'CmdOrCtrl+Z',
+          click: (_item, win) => {
+            const target = win && !win.isDestroyed() ? win : mainWindow;
+            if (target && !target.isDestroyed()) {
+              target.webContents.send('menu:undo');
+            }
+          },
+        },
+        {
+          label: '重做',
+          accelerator: 'CmdOrCtrl+Shift+Z',
+          click: (_item, win) => {
+            const target = win && !win.isDestroyed() ? win : mainWindow;
+            if (target && !target.isDestroyed()) {
+              target.webContents.send('menu:redo');
+            }
+          },
+        },
+        { type: 'separator' },
+        { role: 'cut', label: '剪切' },
+        { role: 'copy', label: '复制' },
+        { role: 'paste', label: '粘贴' },
+        { role: 'pasteAndMatchStyle', label: '粘贴并匹配样式' },
+        { role: 'delete', label: '删除' },
+        { role: 'selectAll', label: '全选' },
+      ],
+    },
+    {
+      label: '视图',
+      submenu: [
+        { role: 'reload', label: '重新加载' },
+        { role: 'toggleDevTools', label: '开发者工具' },
+        { type: 'separator' },
+        { role: 'togglefullscreen', label: '全屏' },
+      ],
+    },
+    {
+      label: '窗口',
+      submenu: [
+        { role: 'minimize', label: '最小化' },
+        { role: 'zoom', label: '缩放' },
+        { type: 'separator' },
+        { role: 'front', label: '前置全部窗口' },
+      ],
+    },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  });
+
+  app.whenReady().then(async () => {
+    if (process.platform === 'darwin' && app.dock) {
+      app.dock.setIcon(path.join(__dirname, 'assets', 'sapphire-icon-mac.png'));
+    }
+    setupMacMenu();
+    notebookDb = new NotebookDB(getDataDir());
+    const storageController = buildStorageController();
+    server = createNotebookServer(storageController, getDistDir());
+    activePort = await listenWithFallback(server, '127.0.0.1', 8899, 8920);
+    console.log(`[Sapphire] Local server ready at http://127.0.0.1:${activePort}`);
+    console.log(`[Sapphire] Data directory: ${notebookDb.dataDir}`);
+
+    registerIpc();
+    await createWindow();
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    });
+  }).catch((err) => {
+    console.error('[Sapphire] Failed to start:', err);
+    app.quit();
+  });
+}
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});
+
+app.on('before-quit', () => {
+  if (server) {
+    try {
+      server.close();
+    } catch {
+      // ignore
+    }
+  }
+  if (notebookDb) notebookDb.close();
+});

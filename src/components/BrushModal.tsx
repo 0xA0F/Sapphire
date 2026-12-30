@@ -1,0 +1,2376 @@
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  X,
+  Undo2,
+  Redo2,
+  Trash2,
+  HelpCircle,
+  Check,
+  CopyPlus,
+  Moon,
+  Sun,
+  Download,
+  ZoomIn,
+  ZoomOut,
+  RotateCcw,
+  Palette,
+} from 'lucide-react';
+import type {
+  BoardMode,
+  BrushElement,
+  BrushModalRequest,
+  BrushPoint,
+  BrushToolId,
+  MediaViewportState,
+} from '../types';
+import { api } from '../services/api';
+import {
+  DEFAULT_CUSTOM_BRUSH_COLORS,
+  loadCustomColors,
+  pushCustomColor,
+} from '../editor/colorUtils';
+import { ColorMatrixPopover } from './ColorMatrixPopover';
+import { ConfirmModal } from './FolderMoveModal';
+import { modCombo, modShiftCombo } from '../utils/platform';
+import {
+  MACBRUSH_COLORS,
+  TEXT_FONT_FAMILY,
+  clampFontSize,
+  clampLineWidth,
+  colorNeedsDarkBg,
+  drawBrushSizePreview,
+  drawElement,
+  drawSelectionRing,
+  drawTextSizePreview,
+  getBounds,
+  hitTest,
+  makeRect,
+  snapLine,
+  translateEl,
+} from './macbrush/engine';
+
+interface Props {
+  request: BrushModalRequest;
+  isActive: boolean;
+  onReady?: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
+  onRequestClose: (dirty: boolean) => void;
+  onClose: () => void;
+  onToast: (msg: string) => void;
+}
+
+const TOOLS: { id: BrushToolId; name: string; key: string; svg: string }[] = [
+  { id: 'pen', name: '画笔', key: 'F', svg: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>' },
+  { id: 'highlighter', name: '荧光笔', key: 'H', svg: '<path d="M9 11l-6 6v3h9l3-3"/><path d="M22 12l-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/><path d="M3 20h18" stroke-width="2.6" opacity="0.45"/>' },
+  { id: 'arrow', name: '箭头', key: 'A', svg: '<path d="M5 19L19 5"/><path d="M9 5h10v10"/>' },
+  { id: 'line', name: '直线', key: 'I', svg: '<path d="M4 20L20 4"/>' },
+  { id: 'rectangle', name: '矩形', key: 'R', svg: '<rect x="4" y="6" width="16" height="12" rx="2"/>' },
+  { id: 'ellipse', name: '圆形', key: 'C', svg: '<ellipse cx="12" cy="12" rx="8" ry="6"/>' },
+  { id: 'text', name: '文字标签', key: 'T', svg: '<path d="M4 7V5h16v2"/><path d="M12 5v14"/><path d="M8 19h8"/>' },
+  { id: 'stepBadge', name: '序号', key: 'N', svg: '<circle cx="12" cy="12" r="9"/><path d="M11 9l2-1v8"/>' },
+  { id: 'mosaic', name: '马赛克', key: 'M', svg: '<rect x="3" y="3" width="5" height="5" rx="1" fill="currentColor" stroke="none"/><rect x="13" y="3" width="5" height="5" rx="1" fill="currentColor" stroke="none" opacity="0.45"/><rect x="8" y="8" width="5" height="5" rx="1" fill="currentColor" stroke="none"/><rect x="17" y="8" width="4" height="5" rx="1" fill="currentColor" stroke="none" opacity="0.65"/><rect x="3" y="13" width="5" height="5" rx="1" fill="currentColor" stroke="none" opacity="0.45"/><rect x="13" y="13" width="5" height="5" rx="1" fill="currentColor" stroke="none"/><rect x="8" y="18" width="5" height="3" rx="1" fill="currentColor" stroke="none" opacity="0.65"/><rect x="17" y="18" width="4" height="3" rx="1" fill="currentColor" stroke="none" opacity="0.35"/>' },
+  { id: 'select', name: '选择/移动', key: 'V', svg: '<path d="M5 3l14 9-6 2-2 6L5 3z"/>' },
+  { id: 'pan', name: '抓手拖动画布', key: 'G', svg: '<path d="M18 11V6a2 2 0 0 0-4 0v4"/><path d="M14 10V4a2 2 0 0 0-4 0v6"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/>' },
+  { id: 'eraser', name: '橡皮擦', key: 'E', svg: '<path d="M20 20H7L3 16l9-9 8 8-4 5"/><path d="M9 10l5 5"/>' },
+];
+
+function computeBaseSize(
+  stageW: number,
+  stageH: number,
+  cw: number,
+  ch: number,
+  fullBleed = false
+) {
+  if (fullBleed) {
+    return { w: Math.max(1, stageW), h: Math.max(1, stageH) };
+  }
+  const availW = Math.max(240, stageW - 16);
+  const availH = Math.max(200, stageH - 16);
+  const fit = Math.min(availW / cw, availH / ch, 1);
+  return { w: Math.max(1, cw * fit), h: Math.max(1, ch * fit) };
+}
+
+function matchVisualRect(
+  stageEl: HTMLElement,
+  vr: MediaViewportState['visualRect'],
+  bSize: { w: number; h: number }
+) {
+  const stageRect = stageEl.getBoundingClientRect();
+  const naturalCX = stageRect.left + stageRect.width / 2;
+  const naturalCY = stageRect.top + stageRect.height / 2;
+  const targetCX = vr.left + vr.width / 2;
+  const targetCY = vr.top + vr.height / 2;
+  const matchedScale = Math.max(0.25, Math.min(8, vr.width / Math.max(1, bSize.w)));
+  const matchedOffset = { x: targetCX - naturalCX, y: targetCY - naturalCY };
+  return { scale: matchedScale, offset: matchedOffset };
+}
+
+function nowSec() {
+  return performance.now() / 1000;
+}
+
+let seq = 0;
+function uid() {
+  return `el-${Date.now()}-${++seq}`;
+}
+
+interface InlineTextState {
+  visible: boolean;
+  editingId: string | null;
+  x: number;
+  y: number;
+  screenX: number;
+  screenY: number;
+  color: string;
+  isRainbow: boolean;
+  fontSize: number;
+  value: string;
+}
+
+export const BrushModal: React.FC<Props> = ({
+  request,
+  isActive,
+  onReady,
+  onDirtyChange,
+  onRequestClose,
+  onClose,
+  onToast,
+}) => {
+  const [tool, setTool] = useState<BrushToolId>(request.mode === 'annotate-image' ? 'arrow' : 'pen');
+  const [colorIdx, setColorIdx] = useState<number>(request.mode === 'annotate-image' ? 1 : 5);
+  const [customHex, setCustomHex] = useState<string>('#ff3b30');
+  const [useCustomColor, setUseCustomColor] = useState(false);
+  const [brushColorOpen, setBrushColorOpen] = useState(false);
+  const [brushPickerPos, setBrushPickerPos] = useState<{ left: number }>({ left: 16 });
+  const [customBrushColors, setCustomBrushColors] = useState<string[]>(() =>
+    loadCustomColors('sapphire_custom_brush_colors', DEFAULT_CUSTOM_BRUSH_COLORS)
+  );
+  const brushColorBtnRef = useRef<HTMLButtonElement | null>(null);
+  const brushPickerRef = useRef<HTMLDivElement | null>(null);
+
+  const [lineWidth, setLineWidth] = useState<number>(4);
+  const [textFontSize, setTextFontSize] = useState<number>(22);
+  const [boardMode, setBoardMode] = useState<BoardMode>('whiteboard');
+  const [canvasSize, setCanvasSize] = useState({ w: 1200, h: 720 });
+  const [baseSize, setBaseSize] = useState({ w: 1000, h: 600 });
+  const [viewScale, setViewScale] = useState(1);
+  const [viewOffset, setViewOffset] = useState({ x: 0, y: 0 });
+  const [spacePanning, setSpacePanning] = useState(false);
+  const [isPanning, setIsPanning] = useState(false);
+  const [showHud, setShowHud] = useState(false);
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [canvasReady, setCanvasReady] = useState(false);
+  const [isDirty, setIsDirty] = useState(false);
+  const dirtyRef = useRef(false);
+  const [historyMeta, setHistoryMeta] = useState({ undo: 0, redo: 0 });
+  const [elementCount, setElementCount] = useState(0);
+  const [drawingId, setDrawingId] = useState<string | undefined>(request.drawingId);
+  const [baseImgFileName, setBaseImgFileName] = useState<string>(request.baseImageFileName || '');
+
+  const [inlineInput, setInlineInput] = useState<InlineTextState>({
+    visible: false,
+    editingId: null,
+    x: 0,
+    y: 0,
+    screenX: 0,
+    screenY: 0,
+    color: '#ff3b30',
+    isRainbow: false,
+    fontSize: 22,
+    value: '',
+  });
+
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const overlayRef = useRef<HTMLCanvasElement | null>(null);
+  const minimapCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const minimapMetaRef = useRef({
+    worldX: 0,
+    worldY: 0,
+    scale: 1,
+    originX: 0,
+    originY: 0,
+    dragging: false,
+  });
+  const textInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const bgImgRef = useRef<HTMLImageElement | null>(null);
+  const elementsRef = useRef<BrushElement[]>([]);
+  const activeElRef = useRef<BrushElement | null>(null);
+  const undoRef = useRef<BrushElement[][]>([]);
+  const redoRef = useRef<BrushElement[][]>([]);
+  const selectedIdRef = useRef<string | null>(null);
+  const hoveredIdRef = useRef<string | null>(null);
+  const nextStepRef = useRef<number>(1);
+  const inlineInputRef = useRef(inlineInput);
+  inlineInputRef.current = inlineInput;
+
+  // Grouped undo state for MacBrush scroll-wheel resizing
+  const lastResizeRef = useRef<{ id: string | null; at: number }>({ id: null, at: 0 });
+  // Floating live cursor size preview pill (canvas-overlay space)
+  const previewRef = useRef<{
+    kind: 'brush' | 'text';
+    value: number;
+    color: string;
+    isRainbow: boolean;
+    stageX: number;
+    stageY: number;
+    until: number;
+  } | null>(null);
+  const previewRafRef = useRef<number | null>(null);
+
+  const dragStateRef = useRef<{
+    isDown: boolean;
+    start: BrushPoint | null;
+    last: BrushPoint | null;
+    undoPushed: boolean;
+  }>({ isDown: false, start: null, last: null, undoPushed: false });
+  const panDragRef = useRef({
+    active: false,
+    pointerId: -1,
+    startX: 0,
+    startY: 0,
+    originX: 0,
+    originY: 0,
+  });
+  const appliedInitialViewportRef = useRef(false);
+  const readySignaledRef = useRef(false);
+
+  const toolRef = useRef(tool);
+  const lineWidthRef = useRef(lineWidth);
+  const textFontSizeRef = useRef(textFontSize);
+  const boardModeRef = useRef(boardMode);
+  const canvasSizeRef = useRef(canvasSize);
+  const baseSizeRef = useRef(baseSize);
+  const viewScaleRef = useRef(viewScale);
+  const viewOffsetRef = useRef(viewOffset);
+  const spacePanningRef = useRef(spacePanning);
+  const colorCfgRef = useRef({ colorIdx, customHex, useCustomColor });
+
+  toolRef.current = tool;
+  lineWidthRef.current = lineWidth;
+  textFontSizeRef.current = textFontSize;
+  boardModeRef.current = boardMode;
+  canvasSizeRef.current = canvasSize;
+  baseSizeRef.current = baseSize;
+  viewScaleRef.current = viewScale;
+  viewOffsetRef.current = viewOffset;
+  spacePanningRef.current = spacePanning;
+  colorCfgRef.current = { colorIdx, customHex, useCustomColor };
+
+  const resolveColorCfg = useCallback(() => {
+    const cfg = colorCfgRef.current;
+    if (cfg.useCustomColor) return { color: cfg.customHex, isRainbow: false };
+    const c = MACBRUSH_COLORS.find((x) => x.id === cfg.colorIdx) || MACBRUSH_COLORS[0];
+    return { color: c.hex, isRainbow: c.rainbow };
+  }, []);
+
+  // ===== Viewport ↔ World coordinate transform (TRUE vector zoom, zero CSS bitmap blur!) =====
+  const getStageTransform = useCallback(() => {
+    const stageEl = stageRef.current;
+    const sr = stageEl ? stageEl.getBoundingClientRect() : { width: 1000, height: 600, left: 0, top: 0 };
+    const sw = Math.max(1, sr.width);
+    const sh = Math.max(1, sr.height);
+    const cw = Math.max(1, canvasSizeRef.current.w);
+    const ch = Math.max(1, canvasSizeRef.current.h);
+    const bw = Math.max(1, baseSizeRef.current.w);
+    const bh = Math.max(1, baseSizeRef.current.h);
+    const s = viewScaleRef.current;
+    const off = viewOffsetRef.current;
+    const scaleX = (bw * s) / cw;
+    const scaleY = (bh * s) / ch;
+    const originX = sw / 2 + off.x - (bw * s) / 2;
+    const originY = sh / 2 + off.y - (bh * s) / 2;
+    return { sw, sh, left: sr.left, top: sr.top, cw, ch, scaleX, scaleY, originX, originY };
+  }, []);
+
+  // ===== Main canvas render: crisp Retina vector redraw at ANY zoom level (10% - 3200%) =====
+  const renderCanvas = useCallback(
+    (includeSelection = true) => {
+      const canvas = canvasRef.current;
+      const stageEl = stageRef.current;
+      if (!canvas || !stageEl) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const { sw, sh, cw, ch, scaleX, scaleY, originX, originY } = getStageTransform();
+      const effScale = Math.max(0.05, Math.min(scaleX, scaleY));
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const pw = Math.max(1, Math.round(sw * dpr));
+      const ph = Math.max(1, Math.round(sh * dpr));
+      if (canvas.width !== pw || canvas.height !== ph) {
+        canvas.width = pw;
+        canvas.height = ph;
+      }
+
+      // 1. Background fill & adaptive infinite crisp dot grid (screen-space dots stay razor sharp!)
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const bgImg = bgImgRef.current;
+      if (bgImg && bgImg.complete && bgImg.naturalWidth > 0) {
+        ctx.fillStyle = '#111318';
+        ctx.fillRect(0, 0, sw, sh);
+        ctx.save();
+        ctx.setTransform(dpr * scaleX, 0, 0, dpr * scaleY, dpr * originX, dpr * originY);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, cw, ch);
+        ctx.imageSmoothingEnabled = effScale < 2.2;
+        ctx.drawImage(bgImg, 0, 0, cw, ch);
+        ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+        ctx.lineWidth = 1 / Math.max(0.1, effScale);
+        ctx.strokeRect(0, 0, cw, ch);
+        ctx.restore();
+      } else {
+        const isDark = boardModeRef.current === 'blackboard';
+        ctx.fillStyle = isDark ? '#1c1e24' : '#fafafc';
+        ctx.fillRect(0, 0, sw, sh);
+
+        // Adaptive infinite dot grid (fixed 1.15px CSS radius regardless of zoom!)
+        let gridStep = 28;
+        while (gridStep * effScale < 18) gridStep *= 2;
+        while (gridStep * effScale > 120) gridStep /= 2;
+        const startX = Math.floor(-originX / scaleX / gridStep) * gridStep;
+        const endX = Math.ceil((sw - originX) / scaleX / gridStep) * gridStep;
+        const startY = Math.floor(-originY / scaleY / gridStep) * gridStep;
+        const endY = Math.ceil((sh - originY) / scaleY / gridStep) * gridStep;
+        ctx.fillStyle = isDark ? 'rgba(255,255,255,0.085)' : 'rgba(0,0,0,0.095)';
+        ctx.beginPath();
+        for (let wy = startY; wy <= endY; wy += gridStep) {
+          const sy = originY + wy * scaleY;
+          for (let wx = startX; wx <= endX; wx += gridStep) {
+            const sx = originX + wx * scaleX;
+            ctx.moveTo(sx + 1.15, sy);
+            ctx.arc(sx, sy, 1.15, 0, Math.PI * 2);
+          }
+        }
+        ctx.fill();
+      }
+
+      // 2. Render EVERY annotation as crisp native vectors in zoomed world space!
+      ctx.save();
+      ctx.setTransform(dpr * scaleX, 0, 0, dpr * scaleY, dpr * originX, dpr * originY);
+      const editingId = inlineInputRef.current.visible ? inlineInputRef.current.editingId : null;
+      for (const el of elementsRef.current) {
+        if (editingId && el.id === editingId) continue;
+        drawElement(ctx, el, includeSelection && el.id === selectedIdRef.current);
+      }
+      if (activeElRef.current) {
+        drawElement(ctx, activeElRef.current, false);
+      }
+      ctx.restore();
+    },
+    [getStageTransform]
+  );
+
+  // ===== Offscreen export canvas (exact logical output, independent of live viewport zoom/pan) =====
+  const renderExportCanvas = useCallback((): HTMLCanvasElement => {
+    const { w: cw, h: ch } = canvasSizeRef.current;
+    const bgImg = bgImgRef.current;
+    let exX = 0;
+    let exY = 0;
+    let exW = cw;
+    let exH = ch;
+
+    // On blank infinite boards, tightly crop around actual drawn elements (+ clean 32px margin)
+    // so small sketches in notes stay compact instead of dragging in a giant empty 16:10 screen box
+    if (!bgImg && elementsRef.current.length > 0) {
+      let elMinX = Infinity;
+      let elMinY = Infinity;
+      let elMaxX = -Infinity;
+      let elMaxY = -Infinity;
+      for (const el of elementsRef.current) {
+        const b = getBounds(el);
+        if (!Number.isFinite(b.x) || !Number.isFinite(b.y) || b.w <= 0 || b.h <= 0) continue;
+        elMinX = Math.min(elMinX, b.x);
+        elMinY = Math.min(elMinY, b.y);
+        elMaxX = Math.max(elMaxX, b.x + b.w);
+        elMaxY = Math.max(elMaxY, b.y + b.h);
+      }
+      if (Number.isFinite(elMinX) && Number.isFinite(elMaxX)) {
+        const pad = 32;
+        exX = Math.floor(elMinX - pad);
+        exY = Math.floor(elMinY - pad);
+        exW = Math.max(1, Math.ceil(elMaxX - elMinX + pad * 2));
+        exH = Math.max(1, Math.ceil(elMaxY - elMinY + pad * 2));
+      }
+    }
+
+    // Clamp export bitmap safely within Chromium/GPU limits (prevents toDataURL returning "data:,")
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const MAX_SIDE = 4096;
+    const MAX_AREA = 12_000_000;
+    const sideScale = MAX_SIDE / Math.max(1, exW, exH);
+    const areaScale = Math.sqrt(MAX_AREA / Math.max(1, exW * exH));
+    const exportScale = Math.max(0.01, Math.min(dpr, sideScale, areaScale));
+    const pw = Math.max(1, Math.min(MAX_SIDE, Math.round(exW * exportScale)));
+    const ph = Math.max(1, Math.min(MAX_SIDE, Math.round(exH * exportScale)));
+
+    const out = document.createElement('canvas');
+    out.width = pw;
+    out.height = ph;
+    const ctx = out.getContext('2d');
+    if (!ctx) return out;
+
+    // 1. Background fill + adaptive dot grid (never loops excessively on giant infinite boards)
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    if (bgImg && bgImg.complete && bgImg.naturalWidth > 0) {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, pw, ph);
+      ctx.drawImage(bgImg, 0, 0, cw * exportScale, ch * exportScale);
+    } else if (boardModeRef.current === 'whiteboard' || boardModeRef.current === 'blackboard') {
+      const isDark = boardModeRef.current === 'blackboard';
+      ctx.fillStyle = isDark ? '#1c1e24' : '#fafafc';
+      ctx.fillRect(0, 0, pw, ph);
+
+      let gridStep = 28;
+      while (gridStep * exportScale < 16) gridStep *= 2;
+      const sx = Math.floor(exX / gridStep) * gridStep;
+      const sy = Math.floor(exY / gridStep) * gridStep;
+      const dotR = Math.max(0.9, Math.min(1.8, 1.15 * Math.min(dpr, Math.max(0.8, exportScale))));
+      ctx.fillStyle = isDark ? 'rgba(255,255,255,0.085)' : 'rgba(0,0,0,0.095)';
+      ctx.beginPath();
+      for (let wy = sy; wy <= exY + exH; wy += gridStep) {
+        const py = (wy - exY) * exportScale;
+        for (let wx = sx; wx <= exX + exW; wx += gridStep) {
+          const px = (wx - exX) * exportScale;
+          ctx.moveTo(px + dotR, py);
+          ctx.arc(px, py, dotR, 0, Math.PI * 2);
+        }
+      }
+      ctx.fill();
+    }
+
+    // 2. Render all vector elements cleanly scaled into the safe PNG buffer
+    ctx.save();
+    ctx.setTransform(exportScale, 0, 0, exportScale, -exX * exportScale, -exY * exportScale);
+    for (const el of elementsRef.current) {
+      drawElement(ctx, el, false);
+    }
+    ctx.restore();
+    return out;
+  }, []);
+
+  // ===== Overlay canvas render (hover dashed ring + floating MacBrush cursor preview pills) =====
+  const renderOverlay = useCallback(() => {
+    const ov = overlayRef.current;
+    const stageEl = stageRef.current;
+    if (!ov || !stageEl) return;
+    const { sw, sh, scaleX, scaleY, originX, originY } = getStageTransform();
+    const swPx = Math.max(1, Math.round(sw));
+    const shPx = Math.max(1, Math.round(sh));
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    if (ov.width !== Math.round(swPx * dpr) || ov.height !== Math.round(shPx * dpr)) {
+      ov.width = Math.round(swPx * dpr);
+      ov.height = Math.round(shPx * dpr);
+    }
+    const ctx = ov.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, sw, sh);
+
+    // 1. Subtle hover ring on hovered annotation (crisp zoomed world-space transform)
+    const hovId = hoveredIdRef.current;
+    if (hovId && hovId !== selectedIdRef.current && !dragStateRef.current.isDown) {
+      const target = elementsRef.current.find((el) => el.id === hovId);
+      if (target) {
+        ctx.save();
+        ctx.setTransform(dpr * scaleX, 0, 0, dpr * scaleY, dpr * originX, dpr * originY);
+        drawSelectionRing(ctx, target, true);
+        ctx.restore();
+      }
+    }
+
+    // 2. Floating MacBrush live cursor size pill (dot + 4.5px or Aa 24pt)
+    const p = previewRef.current;
+    if (p) {
+      const remain = p.until - nowSec();
+      if (remain > 0) {
+        const alpha = remain < 0.25 ? Math.max(0, remain / 0.25) : 1;
+        if (p.kind === 'text') {
+          drawTextSizePreview(ctx, p.stageX, p.stageY, p.value, p.color, p.isRainbow, alpha);
+        } else {
+          drawBrushSizePreview(ctx, p.stageX, p.stageY, p.value, p.color, p.isRainbow, alpha);
+        }
+      } else {
+        previewRef.current = null;
+      }
+    }
+  }, [getStageTransform]);
+
+  const schedulePreviewTick = useCallback(() => {
+    if (previewRafRef.current !== null) return;
+    const tick = () => {
+      previewRafRef.current = null;
+      renderOverlay();
+      if (previewRef.current && previewRef.current.until > nowSec()) {
+        previewRafRef.current = window.requestAnimationFrame(tick);
+      }
+    };
+    previewRafRef.current = window.requestAnimationFrame(tick);
+  }, [renderOverlay]);
+
+  useEffect(() => {
+    return () => {
+      if (previewRafRef.current !== null) {
+        window.cancelAnimationFrame(previewRafRef.current);
+      }
+    };
+  }, []);
+
+  const showCursorPreview = useCallback(
+    (
+      kind: 'brush' | 'text',
+      value: number,
+      clientX: number,
+      clientY: number,
+      color?: string,
+      isRainbow?: boolean
+    ) => {
+      const stageEl = stageRef.current;
+      if (!stageEl) return;
+      const sr = stageEl.getBoundingClientRect();
+      const cfg = resolveColorCfg();
+      previewRef.current = {
+        kind,
+        value,
+        color: color ?? cfg.color,
+        isRainbow: isRainbow ?? cfg.isRainbow,
+        stageX: clientX - sr.left,
+        stageY: clientY - sr.top,
+        until: nowSec() + 0.9,
+      };
+      schedulePreviewTick();
+    },
+    [resolveColorCfg, schedulePreviewTick]
+  );
+
+  // ===== MacBrush Bottom-Right Minimap Renderer =====
+  const renderMinimap = useCallback(() => {
+    const mc = minimapCanvasRef.current;
+    const stageEl = stageRef.current;
+    if (!mc || !stageEl) return;
+    const mapW = 168;
+    const mapH = 88;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    if (mc.width !== Math.round(mapW * dpr) || mc.height !== Math.round(mapH * dpr)) {
+      mc.width = Math.round(mapW * dpr);
+      mc.height = Math.round(mapH * dpr);
+    }
+    const ctx = mc.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, mapW, mapH);
+
+    const cw = canvasSizeRef.current.w;
+    const ch = canvasSizeRef.current.h;
+    const bw = baseSizeRef.current.w;
+    const bh = baseSizeRef.current.h;
+    const sr = stageEl.getBoundingClientRect();
+    const s = viewScaleRef.current;
+    const off = viewOffsetRef.current;
+    const isDark = boardModeRef.current === 'blackboard';
+
+    // Visible viewport mapped into canvas world coordinates
+    const scaleX = (bw * s) / Math.max(1, cw);
+    const scaleY = (bh * s) / Math.max(1, ch);
+    const frameLeft = sr.width / 2 + off.x - (bw * s) / 2;
+    const frameTop = sr.height / 2 + off.y - (bh * s) / 2;
+    const vpX = -frameLeft / Math.max(0.0001, scaleX);
+    const vpY = -frameTop / Math.max(0.0001, scaleY);
+    const vpW = sr.width / Math.max(0.0001, scaleX);
+    const vpH = sr.height / Math.max(0.0001, scaleY);
+
+    let minX = Math.min(0, vpX);
+    let minY = Math.min(0, vpY);
+    let maxX = Math.max(cw, vpX + vpW);
+    let maxY = Math.max(ch, vpY + vpH);
+
+    for (const el of elementsRef.current) {
+      if (el.points?.length) {
+        for (const p of el.points) {
+          if (p.x < minX) minX = p.x;
+          if (p.x > maxX) maxX = p.x;
+          if (p.y < minY) minY = p.y;
+          if (p.y > maxY) maxY = p.y;
+        }
+      } else if (el.start && el.end) {
+        minX = Math.min(minX, el.start.x, el.end.x);
+        minY = Math.min(minY, el.start.y, el.end.y);
+        maxX = Math.max(maxX, el.start.x, el.end.x);
+        maxY = Math.max(maxY, el.start.y, el.end.y);
+      } else if (el.rect) {
+        minX = Math.min(minX, el.rect.x);
+        minY = Math.min(minY, el.rect.y);
+        maxX = Math.max(maxX, el.rect.x + el.rect.w);
+        maxY = Math.max(maxY, el.rect.y + el.rect.h);
+      } else if (el.center) {
+        minX = Math.min(minX, el.center.x - 24);
+        minY = Math.min(minY, el.center.y - 24);
+        maxX = Math.max(maxX, el.center.x + 24);
+        maxY = Math.max(maxY, el.center.y + 24);
+      } else if (el.pos) {
+        minX = Math.min(minX, el.pos.x - 16);
+        minY = Math.min(minY, el.pos.y - 16);
+        maxX = Math.max(maxX, el.pos.x + 80);
+        maxY = Math.max(maxY, el.pos.y + 36);
+      }
+    }
+
+    const spanW = Math.max(1, maxX - minX);
+    const spanH = Math.max(1, maxY - minY);
+    const pad = Math.max(40, Math.max(spanW, spanH) * 0.08);
+    const wx = minX - pad;
+    const wy = minY - pad;
+    const ww = spanW + pad * 2;
+    const wh = spanH + pad * 2;
+
+    const mScale = Math.min(mapW / ww, mapH / wh);
+    const originX = (mapW - ww * mScale) * 0.5;
+    const originY = (mapH - wh * mScale) * 0.5;
+    minimapMetaRef.current = {
+      ...minimapMetaRef.current,
+      worldX: wx,
+      worldY: wy,
+      scale: mScale,
+      originX,
+      originY,
+    };
+
+    const mx = (x: number) => originX + (x - wx) * mScale;
+    const my = (y: number) => originY + (y - wy) * mScale;
+
+    // Origin canvas frame
+    ctx.fillStyle = isDark ? 'rgba(255,255,255,0.06)' : 'rgba(255,255,255,0.75)';
+    ctx.fillRect(mx(0), my(0), cw * mScale, ch * mScale);
+    ctx.strokeStyle = isDark ? 'rgba(255,255,255,0.22)' : 'rgba(0,0,0,0.2)';
+    ctx.lineWidth = 0.8;
+    ctx.setLineDash([2.5, 2]);
+    ctx.strokeRect(mx(0), my(0), cw * mScale, ch * mScale);
+    ctx.setLineDash([]);
+
+    // Mini element thumbnails
+    for (const el of elementsRef.current) {
+      const col = el.isRainbow ? '#af52de' : el.color;
+      if ((el.type === 'pen' || el.type === 'highlighter') && el.points?.length) {
+        ctx.strokeStyle = col;
+        ctx.lineWidth = Math.max(1, Math.min(2.2, el.width * mScale * 2));
+        ctx.beginPath();
+        ctx.moveTo(mx(el.points[0].x), my(el.points[0].y));
+        const step = Math.max(1, Math.floor(el.points.length / 24));
+        for (let i = step; i < el.points.length; i += step) {
+          ctx.lineTo(mx(el.points[i].x), my(el.points[i].y));
+        }
+        const last = el.points[el.points.length - 1];
+        ctx.lineTo(mx(last.x), my(last.y));
+        ctx.stroke();
+      } else if ((el.type === 'arrow' || el.type === 'line') && el.start && el.end) {
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(mx(el.start.x), my(el.start.y));
+        ctx.lineTo(mx(el.end.x), my(el.end.y));
+        ctx.stroke();
+      } else if (el.rect) {
+        ctx.fillStyle = el.type === 'mosaic' ? 'rgba(130,136,150,0.55)' : col;
+        ctx.globalAlpha = 0.55;
+        ctx.fillRect(mx(el.rect.x), my(el.rect.y), Math.max(2, el.rect.w * mScale), Math.max(2, el.rect.h * mScale));
+        ctx.globalAlpha = 1;
+      } else if (el.center) {
+        ctx.fillStyle = col;
+        ctx.beginPath();
+        ctx.arc(mx(el.center.x), my(el.center.y), 2.5, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (el.pos) {
+        ctx.fillStyle = col;
+        ctx.globalAlpha = 0.65;
+        ctx.fillRect(mx(el.pos.x), my(el.pos.y), Math.max(6, 40 * mScale), Math.max(3, 14 * mScale));
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    // Active blue viewport box
+    ctx.fillStyle = 'rgba(0, 122, 255, 0.14)';
+    ctx.fillRect(mx(vpX), my(vpY), Math.max(4, vpW * mScale), Math.max(4, vpH * mScale));
+    ctx.strokeStyle = '#007aff';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(mx(vpX), my(vpY), Math.max(4, vpW * mScale), Math.max(4, vpH * mScale));
+  }, []);
+
+  const resetViewport = useCallback(() => {
+    viewScaleRef.current = 1;
+    viewOffsetRef.current = { x: 0, y: 0 };
+    setViewScale(1);
+    setViewOffset({ x: 0, y: 0 });
+    window.requestAnimationFrame(() => {
+      renderCanvas(true);
+      renderOverlay();
+      renderMinimap();
+    });
+  }, [renderCanvas, renderMinimap, renderOverlay]);
+
+  const fitAllContent = useCallback(() => {
+    const stageEl = stageRef.current;
+    const els = elementsRef.current;
+    if (!stageEl || !els.length) {
+      resetViewport();
+      return;
+    }
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const el of els) {
+      if (el.points?.length) {
+        for (const p of el.points) {
+          minX = Math.min(minX, p.x); minY = Math.min(minY, p.y);
+          maxX = Math.max(maxX, p.x); maxY = Math.max(maxY, p.y);
+        }
+      } else if (el.start && el.end) {
+        minX = Math.min(minX, el.start.x, el.end.x); minY = Math.min(minY, el.start.y, el.end.y);
+        maxX = Math.max(maxX, el.start.x, el.end.x); maxY = Math.max(maxY, el.start.y, el.end.y);
+      } else if (el.rect) {
+        minX = Math.min(minX, el.rect.x); minY = Math.min(minY, el.rect.y);
+        maxX = Math.max(maxX, el.rect.x + el.rect.w); maxY = Math.max(maxY, el.rect.y + el.rect.h);
+      } else if (el.center) {
+        minX = Math.min(minX, el.center.x - 28); minY = Math.min(minY, el.center.y - 28);
+        maxX = Math.max(maxX, el.center.x + 28); maxY = Math.max(maxY, el.center.y + 28);
+      } else if (el.pos) {
+        minX = Math.min(minX, el.pos.x - 16); minY = Math.min(minY, el.pos.y - 16);
+        maxX = Math.max(maxX, el.pos.x + 120); maxY = Math.max(maxY, el.pos.y + 48);
+      }
+    }
+    if (!Number.isFinite(minX)) {
+      resetViewport();
+      return;
+    }
+    const cw = canvasSizeRef.current.w;
+    const ch = canvasSizeRef.current.h;
+    const bw = baseSizeRef.current.w;
+    const bh = baseSizeRef.current.h;
+    const sr = stageEl.getBoundingClientRect();
+    const boxW = Math.max(120, maxX - minX + 96);
+    const boxH = Math.max(120, maxY - minY + 96);
+    const fitW = ((sr.width - 80) / boxW) * (cw / Math.max(1, bw));
+    const fitH = ((sr.height - 140) / boxH) * (ch / Math.max(1, bh));
+    const nextS = Math.max(0.1, Math.min(32, +Math.min(fitW, fitH).toFixed(4)));
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+    const nextO = {
+      x: -((cx - cw / 2) / Math.max(1, cw)) * bw * nextS,
+      y: -((cy - ch / 2) / Math.max(1, ch)) * bh * nextS,
+    };
+    viewScaleRef.current = nextS;
+    viewOffsetRef.current = nextO;
+    setViewScale(nextS);
+    setViewOffset(nextO);
+    window.requestAnimationFrame(() => {
+      renderCanvas(true);
+      renderOverlay();
+      renderMinimap();
+    });
+  }, [renderCanvas, renderMinimap, renderOverlay, resetViewport]);
+
+  const jumpToMinimapPoint = useCallback((clientX: number, clientY: number) => {
+    const mc = minimapCanvasRef.current;
+    if (!mc) return;
+    const mr = mc.getBoundingClientRect();
+    const meta = minimapMetaRef.current;
+    if (meta.scale <= 0.0001) return;
+    const lx = clientX - mr.left;
+    const ly = clientY - mr.top;
+    const worldX = meta.worldX + (lx - meta.originX) / meta.scale;
+    const worldY = meta.worldY + (ly - meta.originY) / meta.scale;
+    const cw = canvasSizeRef.current.w;
+    const ch = canvasSizeRef.current.h;
+    const bw = baseSizeRef.current.w;
+    const bh = baseSizeRef.current.h;
+    const s = viewScaleRef.current;
+    const nextO = {
+      x: -((worldX - cw / 2) / Math.max(1, cw)) * bw * s,
+      y: -((worldY - ch / 2) / Math.max(1, ch)) * bh * s,
+    };
+    viewOffsetRef.current = nextO;
+    setViewOffset(nextO);
+    window.requestAnimationFrame(() => {
+      renderCanvas(true);
+      renderOverlay();
+      renderMinimap();
+    });
+  }, [renderCanvas, renderMinimap, renderOverlay]);
+
+  const zoomByFactor = useCallback(
+    (factor: number, clientX?: number, clientY?: number) => {
+      const stageEl = stageRef.current;
+      const prevS = viewScaleRef.current;
+      const nextS = Math.max(0.1, Math.min(32, +(prevS * factor).toFixed(4)));
+      const prevO = viewOffsetRef.current;
+      let nextO = prevO;
+      if (stageEl && typeof clientX === 'number' && typeof clientY === 'number') {
+        const stageRect = stageEl.getBoundingClientRect();
+        const mx = clientX - (stageRect.left + stageRect.width / 2);
+        const my = clientY - (stageRect.top + stageRect.height / 2);
+        const ratio = nextS / prevS;
+        nextO = {
+          x: mx - (mx - prevO.x) * ratio,
+          y: my - (my - prevO.y) * ratio,
+        };
+      }
+      viewScaleRef.current = nextS;
+      viewOffsetRef.current = nextO;
+      setViewScale(nextS);
+      setViewOffset(nextO);
+      window.requestAnimationFrame(() => {
+        renderCanvas(true);
+        renderOverlay();
+        renderMinimap();
+      });
+    },
+    [renderCanvas, renderMinimap, renderOverlay]
+  );
+
+  const syncHistory = useCallback(() => {
+    setHistoryMeta({ undo: undoRef.current.length, redo: redoRef.current.length });
+  }, []);
+
+  const markDirty = useCallback(
+    (next: boolean) => {
+      if (dirtyRef.current === next) return;
+      dirtyRef.current = next;
+      setIsDirty(next);
+      onDirtyChange?.(next);
+    },
+    [onDirtyChange]
+  );
+
+  const pushUndo = useCallback(() => {
+    undoRef.current.push(JSON.parse(JSON.stringify(elementsRef.current)));
+    if (undoRef.current.length > 80) undoRef.current.shift();
+    redoRef.current = [];
+    syncHistory();
+    markDirty(true);
+  }, [syncHistory, markDirty]);
+
+  const applyColorToActive = useCallback(
+    (color: string, isRainbow: boolean) => {
+      if (inlineInputRef.current.visible) {
+        setInlineInput((cur) => ({ ...cur, color, isRainbow }));
+        return;
+      }
+      const selId = selectedIdRef.current;
+      if (!selId) return;
+      const el = elementsRef.current.find((x) => x.id === selId);
+      if (!el || el.type === 'mosaic') return;
+      if (el.color.toLowerCase() === color.toLowerCase() && Boolean(el.isRainbow) === isRainbow) return;
+      pushUndo();
+      el.color = color;
+      el.isRainbow = isRainbow;
+      renderCanvas(true);
+      renderOverlay();
+      renderMinimap();
+    },
+    [pushUndo, renderCanvas, renderMinimap, renderOverlay]
+  );
+
+  const nextStepNumberForColor = (color: string, isRainbow: boolean): number => {
+    const key = isRainbow ? 'rainbow' : color.toLowerCase();
+    let maxN = 0;
+    for (const el of elementsRef.current) {
+      if (el.type !== 'stepBadge') continue;
+      const ek = el.isRainbow ? 'rainbow' : el.color.toLowerCase();
+      if (ek === key && (el.number || 0) > maxN) {
+        maxN = el.number || 0;
+      }
+    }
+    return maxN + 1;
+  };
+
+  const stepSize = useCallback((delta: number) => {
+    const stageEl = stageRef.current;
+    const sr = stageEl?.getBoundingClientRect();
+    const cx = sr ? sr.left + sr.width / 2 : 400;
+    const cy = sr ? sr.top + sr.height / 2 : 300;
+    if (toolRef.current === 'text') {
+      const nextFs = clampFontSize(textFontSizeRef.current + delta * 2);
+      textFontSizeRef.current = nextFs;
+      setTextFontSize(nextFs);
+      showCursorPreview('text', nextFs, cx, cy);
+    } else if (toolRef.current !== 'mosaic' && toolRef.current !== 'pan' && toolRef.current !== 'eraser') {
+      const nextW = clampLineWidth(lineWidthRef.current + delta * 0.5);
+      lineWidthRef.current = nextW;
+      setLineWidth(nextW);
+      showCursorPreview('brush', nextW, cx, cy);
+    }
+  }, [showCursorPreview]);
+
+  const clientToCanvasPoint = useCallback(
+    (clientX: number, clientY: number): BrushPoint | null => {
+      const { left, top, scaleX, scaleY, originX, originY } = getStageTransform();
+      if (scaleX < 0.0001 || scaleY < 0.0001) return null;
+      return {
+        x: (clientX - left - originX) / scaleX,
+        y: (clientY - top - originY) / scaleY,
+        t: nowSec(),
+      };
+    },
+    [getStageTransform]
+  );
+
+  const findHitElementIndex = useCallback(
+    (pt: BrushPoint, preferTextOnly = false): number => {
+      const tol = Math.max(6, Math.round(12 / Math.max(0.75, viewScaleRef.current)));
+      for (let i = elementsRef.current.length - 1; i >= 0; i--) {
+        const el = elementsRef.current[i];
+        if (preferTextOnly && el.type !== 'text') continue;
+        if (el.type === 'mosaic' && toolRef.current !== 'select' && toolRef.current !== 'eraser') continue;
+        if (hitTest(el, pt, tol)) return i;
+      }
+      return -1;
+    },
+    []
+  );
+
+  // ===== Intuitive Wheel Rules =====
+  // 1. Typing inline text => live-resize THAT text's fontSize (10–96pt)
+  // 2. Hovering an existing element (or selected in Select mode V), excluding mosaic => resize THAT element!
+  // 3. Otherwise (empty canvas OR mosaic / pan / eraser tool) => return false so wheel ZOOMS the canvas!
+  const tryResizeHoveredOrInline = useCallback(
+    (fontDelta: number, lineDelta: number, clientX: number, clientY: number): boolean => {
+      if (inlineInputRef.current.visible) {
+        const nextFs = clampFontSize(inlineInputRef.current.fontSize + fontDelta);
+        if (nextFs !== inlineInputRef.current.fontSize) {
+          setTextFontSize(nextFs);
+          setInlineInput((cur) => ({ ...cur, fontSize: nextFs }));
+          showCursorPreview(
+            'text',
+            nextFs,
+            clientX,
+            clientY,
+            inlineInputRef.current.color,
+            inlineInputRef.current.isRainbow
+          );
+        }
+        return true;
+      }
+
+      const t = toolRef.current;
+      // Never intercept wheel for mosaic / pan / eraser — let wheel zoom the canvas!
+      if (t === 'mosaic' || t === 'pan' || t === 'eraser') return false;
+
+      const pt = clientToCanvasPoint(clientX, clientY);
+      let targetIdx = -1;
+      if (t === 'select' && selectedIdRef.current) {
+        targetIdx = elementsRef.current.findIndex((el) => el.id === selectedIdRef.current);
+      }
+      if (targetIdx < 0 && pt) {
+        if (t === 'text') {
+          targetIdx = findHitElementIndex(pt, true);
+        } else {
+          targetIdx = findHitElementIndex(pt, false);
+        }
+      }
+
+      if (targetIdx < 0) return false;
+      const el = elementsRef.current[targetIdx];
+      if (el.type === 'mosaic') return false;
+
+      const now = nowSec();
+      if (lastResizeRef.current.id !== el.id || now - lastResizeRef.current.at > 0.65) {
+        pushUndo();
+        lastResizeRef.current = { id: el.id, at: now };
+      } else {
+        lastResizeRef.current.at = now;
+      }
+
+      if (el.type === 'text') {
+        const nextFs = clampFontSize((el.fontSize || 20) + fontDelta);
+        el.fontSize = nextFs;
+        setTextFontSize(nextFs);
+        renderCanvas(true);
+        renderMinimap();
+        showCursorPreview('text', nextFs, clientX, clientY, el.color, el.isRainbow);
+      } else {
+        const nextW = clampLineWidth(el.width + lineDelta);
+        el.width = nextW;
+        setLineWidth(nextW);
+        renderCanvas(true);
+        renderMinimap();
+        showCursorPreview('brush', nextW, clientX, clientY, el.color, el.isRainbow);
+      }
+      return true;
+    },
+    [clientToCanvasPoint, findHitElementIndex, pushUndo, renderCanvas, renderMinimap, showCursorPreview]
+  );
+
+  // Non-passive wheel handler:
+  // - ⌘/Ctrl + scroll or pinch => ALWAYS zoom canvas centered at cursor
+  // - Typing inline text / hovering an arrow, shape, stroke, badge, or text => resize THAT element directly
+  // - Empty canvas OR mosaic/pan/eraser => ZOOM canvas smoothly around cursor!
+  useEffect(() => {
+    const stageEl = stageRef.current;
+    if (!stageEl) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      if (!e.metaKey && !e.ctrlKey) {
+        const raw = -e.deltaY;
+        if (Math.abs(raw) >= 0.01) {
+          const isPrecise = e.deltaMode === 0 && Math.abs(raw) < 40;
+          const fontDelta = isPrecise ? raw * 0.45 : raw > 0 ? 2.5 : -2.5;
+          const lineDelta = isPrecise ? raw * 0.16 : raw > 0 ? 1.5 : -1.5;
+          if (tryResizeHoveredOrInline(fontDelta, lineDelta, e.clientX, e.clientY)) {
+            return;
+          }
+        }
+      }
+      // Default: smooth cursor-centered canvas zoom!
+      const factor = e.ctrlKey
+        ? Math.max(0.5, Math.min(2, Math.exp(-e.deltaY * 0.01)))
+        : e.deltaMode === 0 && Math.abs(e.deltaY) < 40
+          ? Math.max(0.85, Math.min(1.18, Math.exp(-e.deltaY * 0.004)))
+          : e.deltaY < 0
+            ? 1.12
+            : 1 / 1.12;
+      zoomByFactor(factor, e.clientX, e.clientY);
+    };
+    stageEl.addEventListener('wheel', onWheel, { passive: false });
+    return () => stageEl.removeEventListener('wheel', onWheel);
+  }, [tryResizeHoveredOrInline, zoomByFactor]);
+
+  const loadImageEl = (url: string): Promise<HTMLImageElement> =>
+    new Promise((resolve, reject) => {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('加载底图失败'));
+      img.src = url;
+    });
+
+  const isBlankCreate =
+    request.mode !== 'edit-drawing' &&
+    request.mode !== 'annotate-image' &&
+    !request.baseImageUrl &&
+    !baseImgFileName;
+
+  // Pre-paint viewport sync: match Lightbox visualRect on Frame 1
+  useLayoutEffect(() => {
+    const stageEl = stageRef.current;
+    if (!stageEl) return;
+    const stageRect = stageEl.getBoundingClientRect();
+    if (request.initialViewport) {
+      const vr = request.initialViewport.visualRect;
+      const bSize = computeBaseSize(stageRect.width, stageRect.height, vr.width, vr.height, false);
+      baseSizeRef.current = bSize;
+      setBaseSize(bSize);
+      const matched = matchVisualRect(stageEl, vr, bSize);
+      viewScaleRef.current = matched.scale;
+      viewOffsetRef.current = matched.offset;
+      setViewScale(matched.scale);
+      setViewOffset(matched.offset);
+    } else if (isBlankCreate && stageRect.width >= 100 && stageRect.height >= 100) {
+      const w = Math.round(stageRect.width);
+      const h = Math.round(stageRect.height);
+      canvasSizeRef.current = { w, h };
+      setCanvasSize({ w, h });
+      const bSize = { w: stageRect.width, h: stageRect.height };
+      baseSizeRef.current = bSize;
+      setBaseSize(bSize);
+      viewScaleRef.current = 1;
+      viewOffsetRef.current = { x: 0, y: 0 };
+      setViewScale(1);
+      setViewOffset({ x: 0, y: 0 });
+    } else {
+      const bSize = computeBaseSize(
+        stageRect.width,
+        stageRect.height,
+        canvasSizeRef.current.w,
+        canvasSizeRef.current.h,
+        isBlankCreate
+      );
+      baseSizeRef.current = bSize;
+      setBaseSize(bSize);
+      viewScaleRef.current = 1;
+      viewOffsetRef.current = { x: 0, y: 0 };
+      setViewScale(1);
+      setViewOffset({ x: 0, y: 0 });
+    }
+  }, [request.initialViewport, isBlankCreate]);
+
+  // Keep baseSize and overlay updated on resize
+  useEffect(() => {
+    const stageEl = stageRef.current;
+    const recalc = () => {
+      const el = stageRef.current;
+      if (!el) return;
+      const stageRect = el.getBoundingClientRect();
+      if (stageRect.width < 10 || stageRect.height < 10) return;
+      if (isBlankCreate && elementsRef.current.length === 0) {
+        const w = Math.round(stageRect.width);
+        const h = Math.round(stageRect.height);
+        canvasSizeRef.current = { w, h };
+        setCanvasSize({ w, h });
+        const bSize = { w: stageRect.width, h: stageRect.height };
+        baseSizeRef.current = bSize;
+        setBaseSize(bSize);
+        window.requestAnimationFrame(() => {
+          renderCanvas(true);
+          renderOverlay();
+        });
+        return;
+      }
+      const bSize = computeBaseSize(
+        stageRect.width,
+        stageRect.height,
+        canvasSizeRef.current.w,
+        canvasSizeRef.current.h,
+        false
+      );
+      baseSizeRef.current = bSize;
+      setBaseSize(bSize);
+      window.requestAnimationFrame(renderOverlay);
+    };
+    window.addEventListener('resize', recalc);
+    let ro: ResizeObserver | null = null;
+    if (stageEl && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => recalc());
+      ro.observe(stageEl);
+    }
+    return () => {
+      window.removeEventListener('resize', recalc);
+      ro?.disconnect();
+    };
+  }, [renderOverlay, renderCanvas, isBlankCreate]);
+
+  // Load existing drawing or base screenshot on mount
+  useEffect(() => {
+    let cancelled = false;
+    const init = async () => {
+      try {
+        if (request.mode === 'edit-drawing' && request.drawingId) {
+          const rec = await api.getDrawing(request.drawingId);
+          if (cancelled) return;
+          setDrawingId(rec.drawing_id);
+          setBoardMode(rec.board_mode || 'whiteboard');
+          setBaseImgFileName(rec.base_image_file_name || '');
+          const size = { w: rec.canvas_width || 1200, h: rec.canvas_height || 720 };
+          setCanvasSize(size);
+          canvasSizeRef.current = size;
+          elementsRef.current = Array.isArray(rec.elements) ? rec.elements : [];
+          setElementCount(elementsRef.current.length);
+          const maxNum = elementsRef.current
+            .filter((e) => e.type === 'stepBadge')
+            .reduce((m, e) => Math.max(m, e.number || 0), 0);
+          nextStepRef.current = maxNum + 1;
+
+          if (rec.base_image_file_name) {
+            const img = await loadImageEl(`/note-img/${rec.base_image_file_name}`);
+            if (cancelled) return;
+            bgImgRef.current = img;
+          }
+        } else if (request.mode === 'annotate-image' && request.baseImageUrl) {
+          const img = await loadImageEl(request.baseImageUrl);
+          if (cancelled) return;
+          bgImgRef.current = img;
+          const maxDim = 1500;
+          let w = img.naturalWidth || 1200;
+          let h = img.naturalHeight || 720;
+          if (w > maxDim || h > maxDim) {
+            const ratio = Math.min(maxDim / w, maxDim / h);
+            w = Math.round(w * ratio);
+            h = Math.round(h * ratio);
+          }
+          setCanvasSize({ w, h });
+          canvasSizeRef.current = { w, h };
+          setBoardMode('transparent');
+        }
+      } catch (err: any) {
+        onToast(err?.message || '初始化画板失败');
+      } finally {
+        if (!cancelled) {
+          const stageEl = stageRef.current;
+          if (stageEl) {
+            const stageRect = stageEl.getBoundingClientRect();
+            const bSize = computeBaseSize(
+              stageRect.width,
+              stageRect.height,
+              canvasSizeRef.current.w,
+              canvasSizeRef.current.h,
+              isBlankCreate
+            );
+            baseSizeRef.current = bSize;
+            setBaseSize(bSize);
+            if (request.initialViewport && !appliedInitialViewportRef.current) {
+              const matched = matchVisualRect(
+                stageEl,
+                request.initialViewport.visualRect,
+                bSize
+              );
+              viewScaleRef.current = matched.scale;
+              viewOffsetRef.current = matched.offset;
+              setViewScale(matched.scale);
+              setViewOffset(matched.offset);
+              appliedInitialViewportRef.current = true;
+            }
+          }
+          setLoading(false);
+          setCanvasReady(true);
+          window.requestAnimationFrame(() => {
+            if (cancelled) return;
+            renderCanvas(true);
+            renderOverlay();
+            if (!readySignaledRef.current) {
+              readySignaledRef.current = true;
+              onReady?.();
+            }
+          });
+        }
+      }
+    };
+    void init();
+    return () => {
+      cancelled = true;
+    };
+  }, [request, onToast, onReady, renderCanvas, renderOverlay]);
+
+  useEffect(() => {
+    renderCanvas(true);
+  }, [boardMode, canvasSize, renderCanvas]);
+
+  // Clear selection when switching away from Select tool so picking a new tool's color won't mutate the old shape
+  useEffect(() => {
+    if (tool !== 'select' && selectedIdRef.current) {
+      selectedIdRef.current = null;
+      renderCanvas(true);
+      renderOverlay();
+    }
+  }, [tool, renderCanvas, renderOverlay]);
+
+  const openInlineTextEditor = useCallback(
+    (
+      pos: BrushPoint,
+      color: string,
+      isRainbow: boolean,
+      fontSize: number,
+      value = '',
+      editingId: string | null = null
+    ) => {
+      const { scaleX, scaleY, originX, originY } = getStageTransform();
+      setInlineInput({
+        visible: true,
+        editingId,
+        x: pos.x,
+        y: pos.y,
+        screenX: originX + pos.x * scaleX - 8 * scaleX,
+        screenY: originY + pos.y * scaleY - 4 * scaleY,
+        color,
+        isRainbow,
+        fontSize,
+        value,
+      });
+      setTimeout(() => {
+        const el = textInputRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(el.value.length, el.value.length);
+        }
+        renderCanvas(true);
+      }, 0);
+    },
+    [getStageTransform, renderCanvas]
+  );
+
+  const commitInlineText = useCallback(() => {
+    const cur = inlineInputRef.current;
+    if (!cur.visible) return;
+    const text = cur.value.trim();
+    const editingId = cur.editingId;
+    setInlineInput((prev) => ({ ...prev, visible: false, editingId: null, value: '' }));
+
+    if (editingId) {
+      const existing = elementsRef.current.find((el) => el.id === editingId);
+      if (existing) {
+        if (!text) {
+          pushUndo();
+          elementsRef.current = elementsRef.current.filter((el) => el.id !== editingId);
+          if (selectedIdRef.current === editingId) selectedIdRef.current = null;
+        } else if (existing.text !== text || existing.fontSize !== cur.fontSize) {
+          pushUndo();
+          existing.text = text;
+          existing.fontSize = cur.fontSize;
+          existing.color = cur.color;
+          existing.isRainbow = cur.isRainbow;
+        }
+      }
+    } else if (text) {
+      pushUndo();
+      elementsRef.current.push({
+        id: uid(),
+        type: 'text',
+        color: cur.color,
+        isRainbow: cur.isRainbow,
+        width: lineWidthRef.current,
+        pos: { x: cur.x, y: cur.y },
+        text,
+        fontSize: cur.fontSize,
+        createdAt: nowSec(),
+      });
+    }
+    window.requestAnimationFrame(() => {
+      setElementCount(elementsRef.current.length);
+      renderCanvas(true);
+      renderMinimap();
+    });
+  }, [pushUndo, renderCanvas, renderMinimap]);
+
+  const eraseAt = (pt: BrushPoint) => {
+    const tol = Math.max(4, Math.round(14 / Math.max(1, viewScaleRef.current)));
+    for (let i = elementsRef.current.length - 1; i >= 0; i--) {
+      if (hitTest(elementsRef.current[i], pt, tol)) {
+        if (!dragStateRef.current.undoPushed) {
+          pushUndo();
+          dragStateRef.current.undoPushed = true;
+        }
+        const [removed] = elementsRef.current.splice(i, 1);
+        if (removed.id === selectedIdRef.current) selectedIdRef.current = null;
+        if (removed.id === hoveredIdRef.current) hoveredIdRef.current = null;
+        break;
+      }
+    }
+  };
+
+  const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement)?.closest?.('.brush-inline-input')) return;
+    const shouldPan =
+      e.button === 1 ||
+      e.button === 2 ||
+      (e.button === 0 && (spacePanningRef.current || toolRef.current === 'pan'));
+    if (!shouldPan) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    panDragRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      originX: viewOffsetRef.current.x,
+      originY: viewOffsetRef.current.y,
+    };
+    setIsPanning(true);
+  };
+
+  const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (panDragRef.current.active) {
+      const nextO = {
+        x: panDragRef.current.originX + (e.clientX - panDragRef.current.startX),
+        y: panDragRef.current.originY + (e.clientY - panDragRef.current.startY),
+      };
+      viewOffsetRef.current = nextO;
+      setViewOffset(nextO);
+      window.requestAnimationFrame(() => {
+        renderCanvas(true);
+        renderOverlay();
+      });
+      return;
+    }
+
+    // Track hover element on overlay so user knows wheel will resize THAT arrow/text/shape!
+    if (!dragStateRef.current.isDown && !inlineInputRef.current.visible) {
+      const pt = clientToCanvasPoint(e.clientX, e.clientY);
+      const t = toolRef.current;
+      let nextHover: string | null = null;
+      if (pt && t !== 'pan' && t !== 'eraser') {
+        const idx = findHitElementIndex(pt, t === 'text');
+        if (idx >= 0) nextHover = elementsRef.current[idx].id;
+      }
+      if (nextHover !== hoveredIdRef.current) {
+        hoveredIdRef.current = nextHover;
+        renderOverlay();
+      }
+    }
+  };
+
+  const handleStagePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!panDragRef.current.active) return;
+    if (e.currentTarget.hasPointerCapture?.(panDragRef.current.pointerId)) {
+      try {
+        e.currentTarget.releasePointerCapture(panDragRef.current.pointerId);
+      } catch {
+        // ignore
+      }
+    }
+    panDragRef.current.active = false;
+    setIsPanning(false);
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.button !== 0 || spacePanningRef.current || toolRef.current === 'pan') return;
+    if (inlineInputRef.current.visible) {
+      commitInlineText();
+      return;
+    }
+    const pt = clientToCanvasPoint(e.clientX, e.clientY);
+    if (!pt) return;
+    const t = toolRef.current;
+    const { color: col, isRainbow } = resolveColorCfg();
+
+    e.stopPropagation();
+    if (t !== 'text' && t !== 'stepBadge') {
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore synthetic/released pointer capture errors
+      }
+    }
+    dragStateRef.current = { isDown: true, start: pt, last: pt, undoPushed: false };
+    hoveredIdRef.current = null;
+
+    if (t === 'pen' || t === 'highlighter') {
+      activeElRef.current = {
+        id: uid(),
+        type: t,
+        color: col,
+        isRainbow,
+        width: lineWidthRef.current,
+        points: [pt],
+        createdAt: pt.t,
+      };
+    } else if (t === 'arrow' || t === 'line') {
+      activeElRef.current = {
+        id: uid(),
+        type: t,
+        color: col,
+        isRainbow,
+        width: lineWidthRef.current,
+        start: { ...pt },
+        end: { ...pt },
+        createdAt: pt.t,
+      };
+    } else if (t === 'rectangle' || t === 'ellipse') {
+      activeElRef.current = {
+        id: uid(),
+        type: t,
+        color: col,
+        isRainbow,
+        width: lineWidthRef.current,
+        rect: { x: pt.x, y: pt.y, w: 0, h: 0 },
+        filled: e.altKey,
+        createdAt: pt.t,
+      };
+    } else if (t === 'mosaic') {
+      activeElRef.current = {
+        id: uid(),
+        type: 'mosaic',
+        color: col,
+        width: lineWidthRef.current,
+        rect: { x: pt.x, y: pt.y, w: 0, h: 0 },
+        seed: Math.floor(Math.random() * 1e9) + 1,
+        createdAt: pt.t,
+      };
+    } else if (t === 'stepBadge') {
+      pushUndo();
+      elementsRef.current.push({
+        id: uid(),
+        type: 'stepBadge',
+        color: col,
+        isRainbow,
+        width: lineWidthRef.current,
+        center: { x: pt.x, y: pt.y },
+        number: nextStepNumberForColor(col, isRainbow),
+        createdAt: pt.t,
+      });
+    } else if (t === 'text') {
+      dragStateRef.current.isDown = false;
+      const hitIdx = findHitElementIndex(pt, true);
+      if (hitIdx >= 0) {
+        const el = elementsRef.current[hitIdx];
+        if (el.pos) {
+          setTextFontSize(el.fontSize || 22);
+          openInlineTextEditor(
+            el.pos,
+            el.color,
+            Boolean(el.isRainbow),
+            el.fontSize || 22,
+            el.text || '',
+            el.id
+          );
+          return;
+        }
+      }
+      openInlineTextEditor(pt, col, isRainbow, textFontSizeRef.current, '', null);
+      return;
+    } else if (t === 'select') {
+      const idx = findHitElementIndex(pt, false);
+      selectedIdRef.current = idx >= 0 ? elementsRef.current[idx].id : null;
+    } else if (t === 'eraser') {
+      eraseAt(pt);
+    }
+    renderCanvas(true);
+    renderOverlay();
+  };
+
+  const handleCanvasDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const pt = clientToCanvasPoint(e.clientX, e.clientY);
+    if (!pt) return;
+    const hitIdx = findHitElementIndex(pt, true);
+    if (hitIdx >= 0) {
+      const el = elementsRef.current[hitIdx];
+      if (el.pos) {
+        e.stopPropagation();
+        setTextFontSize(el.fontSize || 22);
+        openInlineTextEditor(
+          el.pos,
+          el.color,
+          Boolean(el.isRainbow),
+          el.fontSize || 22,
+          el.text || '',
+          el.id
+        );
+      }
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!dragStateRef.current.isDown) return;
+    const pt = clientToCanvasPoint(e.clientX, e.clientY);
+    if (!pt) return;
+    const t = toolRef.current;
+    const start = dragStateRef.current.start!;
+    const last = dragStateRef.current.last!;
+    const active = activeElRef.current;
+
+    if (active) {
+      if (t === 'pen' || t === 'highlighter') {
+        active.points!.push(pt);
+      } else if (t === 'arrow' || t === 'line') {
+        active.end = e.shiftKey ? snapLine(start, pt) : pt;
+      } else if (t === 'rectangle' || t === 'ellipse') {
+        active.rect = makeRect(start, pt, e.shiftKey);
+        active.filled = e.altKey;
+      } else if (t === 'mosaic') {
+        active.rect = makeRect(start, pt, false);
+      }
+    } else if (t === 'select' && selectedIdRef.current) {
+      const target = elementsRef.current.find((el) => el.id === selectedIdRef.current);
+      if (target) {
+        if (!dragStateRef.current.undoPushed) {
+          pushUndo();
+          dragStateRef.current.undoPushed = true;
+        }
+        translateEl(target, pt.x - last.x, pt.y - last.y);
+      }
+    } else if (t === 'eraser') {
+      eraseAt(pt);
+    }
+    dragStateRef.current.last = pt;
+    renderCanvas(true);
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!dragStateRef.current.isDown) return;
+    dragStateRef.current.isDown = false;
+    const active = activeElRef.current;
+    if (active) {
+      const keep =
+        (active.type === 'arrow' || active.type === 'line') && active.start && active.end
+          ? Math.hypot(active.end.x - active.start.x, active.end.y - active.start.y) >= 4
+          : active.rect
+            ? active.rect.w >= 4 || active.rect.h >= 4
+            : true;
+      if (keep) {
+        pushUndo();
+        elementsRef.current.push(active);
+        setElementCount(elementsRef.current.length);
+        // Immediately hover the just-drawn element so plain scroll wheel resizes it right away!
+        const pt = clientToCanvasPoint(e.clientX, e.clientY);
+        if (pt && active.type !== 'mosaic') {
+          hoveredIdRef.current = active.id;
+        }
+      }
+      activeElRef.current = null;
+    }
+    renderCanvas(true);
+    renderOverlay();
+    renderMinimap();
+  };
+
+  const syncNextStep = () => {
+    const maxNum = elementsRef.current
+      .filter((e) => e.type === 'stepBadge')
+      .reduce((m, e) => Math.max(m, e.number || 0), 0);
+    nextStepRef.current = maxNum + 1;
+  };
+
+  const doUndo = useCallback(() => {
+    if (!undoRef.current.length) return;
+    redoRef.current.push(JSON.parse(JSON.stringify(elementsRef.current)));
+    elementsRef.current = undoRef.current.pop()!;
+    selectedIdRef.current = null;
+    hoveredIdRef.current = null;
+    lastResizeRef.current = { id: null, at: 0 };
+    setElementCount(elementsRef.current.length);
+    syncNextStep();
+    syncHistory();
+    renderCanvas(true);
+    renderOverlay();
+    renderMinimap();
+  }, [renderCanvas, renderMinimap, renderOverlay, syncHistory]);
+
+  const doRedo = useCallback(() => {
+    if (!redoRef.current.length) return;
+    undoRef.current.push(JSON.parse(JSON.stringify(elementsRef.current)));
+    elementsRef.current = redoRef.current.pop()!;
+    selectedIdRef.current = null;
+    hoveredIdRef.current = null;
+    lastResizeRef.current = { id: null, at: 0 };
+    setElementCount(elementsRef.current.length);
+    syncNextStep();
+    syncHistory();
+    renderCanvas(true);
+    renderOverlay();
+    renderMinimap();
+  }, [renderCanvas, renderMinimap, renderOverlay, syncHistory]);
+
+  const doClear = useCallback(() => {
+    if (!elementsRef.current.length) return;
+    pushUndo();
+    elementsRef.current = [];
+    setElementCount(0);
+    selectedIdRef.current = null;
+    hoveredIdRef.current = null;
+    nextStepRef.current = 1;
+    renderCanvas(true);
+    renderOverlay();
+    renderMinimap();
+    onToast(`已清空画布（按 ${modCombo('Z')} 可撤销）`);
+  }, [pushUndo, renderCanvas, renderMinimap, renderOverlay, onToast]);
+
+  const handleSave = async (replaceExisting: boolean) => {
+    if (inlineInputRef.current.visible) commitInlineText();
+    setSaving(true);
+    try {
+      const exportCanvas = renderExportCanvas();
+      const dataUrl = exportCanvas.toDataURL('image/png');
+      if (!dataUrl || !dataUrl.startsWith('data:image/png;base64,') || dataUrl.length < 100) {
+        throw new Error('画布导出失败（图片数据为空），请检查绘制范围后重试');
+      }
+      const useDrawingId = replaceExisting && request.mode === 'edit-drawing' ? drawingId : undefined;
+      const saved = await api.saveDrawing({
+        drawing_id: useDrawingId,
+        note_id: request.noteId || '',
+        png_base64: dataUrl,
+        base_image_file_name: baseImgFileName,
+        board_mode: boardMode,
+        canvas_width: canvasSize.w,
+        canvas_height: canvasSize.h,
+        elements: elementsRef.current,
+      });
+
+      markDirty(false);
+      request.onSaved({
+        drawingId: saved.drawing_id,
+        pngFileName: saved.png_file_name,
+        url: saved.url,
+        replaceExisting,
+      });
+      onToast(request.mode === 'edit-drawing' ? '绘图已更新！' : '已插入笔记（双击可继续编辑）');
+      onClose();
+    } catch (err: any) {
+      onToast(`保存绘图失败：${err?.message || '未知错误'}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleExportLocalPng = () => {
+    const exportCanvas = renderExportCanvas();
+    const url = exportCanvas.toDataURL('image/png');
+    if (!url || !url.startsWith('data:image/png;base64,') || url.length < 100) {
+      onToast('导出 PNG 失败（图片数据为空），请检查绘制范围后重试');
+      return;
+    }
+    const a = document.createElement('a');
+    a.download = `Sapphire-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.png`;
+    a.href = url;
+    a.click();
+  };
+
+  // Keyboard shortcuts matching MacBrush (Esc NEVER closes or discards drawing tab!)
+  useEffect(() => {
+    if (!isActive) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector('.modal-backdrop')) return;
+      if (inlineInputRef.current.visible) return;
+      const mod = e.ctrlKey || e.metaKey;
+      const k = e.key.toLowerCase();
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        if (!spacePanningRef.current) {
+          spacePanningRef.current = true;
+          setSpacePanning(true);
+        }
+        return;
+      }
+      if (mod && k === 'z') {
+        if (window.desktopBridge?.platform === 'darwin' && window.desktopBridge?.onMenuAction) {
+          return;
+        }
+        e.preventDefault();
+        if (e.shiftKey) doRedo();
+        else doUndo();
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (brushColorOpen) setBrushColorOpen(false);
+        else if (showHud) setShowHud(false);
+        else if (selectedIdRef.current) {
+          selectedIdRef.current = null;
+          renderCanvas(true);
+        }
+        return;
+      }
+      if (e.key === 'Backspace' || e.key === 'Delete') {
+        if (selectedIdRef.current) {
+          e.preventDefault();
+          pushUndo();
+          elementsRef.current = elementsRef.current.filter((el) => el.id !== selectedIdRef.current);
+          selectedIdRef.current = null;
+          renderCanvas(true);
+          renderOverlay();
+        }
+        return;
+      }
+      if (!mod && (e.key === '+' || e.key === '=')) {
+        e.preventDefault();
+        zoomByFactor(1.2);
+        return;
+      }
+      if (!mod && e.key === '-') {
+        e.preventDefault();
+        zoomByFactor(1 / 1.2);
+        return;
+      }
+      if (!mod && e.key === '0') {
+        e.preventDefault();
+        resetViewport();
+        return;
+      }
+      const map: Record<string, BrushToolId> = {
+        f: 'pen', p: 'pen', h: 'highlighter', a: 'arrow', i: 'line',
+        r: 'rectangle', c: 'ellipse', o: 'ellipse', t: 'text',
+        n: 'stepBadge', m: 'mosaic', v: 'select', g: 'pan', e: 'eraser',
+      };
+      if (!mod && map[k]) {
+        setTool(map[k]);
+        return;
+      }
+      if (!mod && ['1', '2', '3', '4', '5', '6', '7', '8', '9'].includes(e.key)) {
+        const idNum = Number(e.key);
+        const preset = MACBRUSH_COLORS.find((x) => x.id === idNum);
+        setUseCustomColor(false);
+        setColorIdx(idNum);
+        setBrushColorOpen(false);
+        if (preset) applyColorToActive(preset.hex, preset.rainbow);
+        return;
+      }
+      if (e.key === '[') { stepSize(-1); return; }
+      if (e.key === ']') { stepSize(1); return; }
+      if (!mod && !baseImgFileName && k === 'w') { setBoardMode('whiteboard'); markDirty(true); return; }
+      if (!mod && !baseImgFileName && k === 'b') { setBoardMode('blackboard'); markDirty(true); return; }
+      if (e.key === '?' || e.key === '/') { setShowHud((v) => !v); }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        spacePanningRef.current = false;
+        setSpacePanning(false);
+      }
+    };
+    const onBlur = () => {
+      spacePanningRef.current = false;
+      setSpacePanning(false);
+      panDragRef.current.active = false;
+      setIsPanning(false);
+    };
+    const onMenuHistory = (e: Event) => {
+      if (document.querySelector('.modal-backdrop, .lightbox-overlay')) return;
+      if (inlineInputRef.current.visible) return;
+      const detail = (e as CustomEvent<'undo' | 'redo'>).detail;
+      if (detail === 'undo') doUndo();
+      else if (detail === 'redo') doRedo();
+    };
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    window.addEventListener('sapphire:brush-history', onMenuHistory);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('sapphire:brush-history', onMenuHistory);
+    };
+  }, [
+    isActive,
+    brushColorOpen,
+    showHud,
+    doUndo,
+    doRedo,
+    pushUndo,
+    renderCanvas,
+    renderOverlay,
+    baseImgFileName,
+    zoomByFactor,
+    resetViewport,
+    stepSize,
+    markDirty,
+    applyColorToActive,
+  ]);
+
+  useEffect(() => {
+    if (!brushColorOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        brushPickerRef.current &&
+        !brushPickerRef.current.contains(target) &&
+        brushColorBtnRef.current &&
+        !brushColorBtnRef.current.contains(target)
+      ) {
+        setBrushColorOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocDown);
+    return () => document.removeEventListener('mousedown', onDocDown);
+  }, [brushColorOpen]);
+
+  const cycleBoard = () => {
+    if (baseImgFileName) return;
+    setBoardMode((m) => (m === 'whiteboard' ? 'blackboard' : 'whiteboard'));
+    markDirty(true);
+  };
+
+  const showMinimap =
+    Math.abs(viewScale - 1) > 0.01 ||
+    Math.hypot(viewOffset.x, viewOffset.y) > 4 ||
+    elementCount > 0;
+
+  useEffect(() => {
+    if (showMinimap) {
+      window.requestAnimationFrame(renderMinimap);
+    }
+  }, [showMinimap, viewScale, viewOffset, elementCount, boardMode, baseSize, renderMinimap]);
+
+  const activeColorPreset =
+    MACBRUSH_COLORS.find((x) => x.id === colorIdx) || MACBRUSH_COLORS[0];
+  const activeDotColor = useCustomColor ? customHex : activeColorPreset.hex;
+  const displayRatio = (baseSize.w * viewScale) / Math.max(1, canvasSize.w);
+  const inlineDisplayFs = Math.max(11, Math.round(inlineInput.fontSize * displayRatio));
+  const inlineNeedsDark = !inlineInput.isRainbow && colorNeedsDarkBg(inlineInput.color);
+  const inlineLines = (inlineInput.value || '').split(/\r?\n/);
+  const inlineMaxUnits = Math.max(
+    2,
+    ...inlineLines.map((l) =>
+      Array.from(l).reduce((acc, ch) => acc + (ch.charCodeAt(0) > 255 ? 2 : 1), 0)
+    )
+  );
+  const inlineWidthPx = Math.max(
+    Math.round(inlineDisplayFs * 2.2),
+    Math.round(inlineMaxUnits * inlineDisplayFs * 0.56 + 24)
+  );
+  const inlineHeightPx = Math.max(
+    Math.round(inlineDisplayFs * 1.38 + 10),
+    Math.round(inlineLines.length * inlineDisplayFs * 1.34 + 10)
+  );
+
+  return (
+    <div
+      className="brush-tab-shell"
+      data-role="brush-tab-page"
+    >
+      {/* Top Bar */}
+      <div className="brush-topbar">
+        <div className="brush-title-group">
+          <span className="brush-badge">MacBrush</span>
+          <span className="brush-title">
+            {request.mode === 'edit-drawing'
+              ? '编辑矢量绘图（滚轮直接调粗细 / 字号）'
+              : request.mode === 'annotate-image'
+                ? '截图标注模式（滚轮直接调粗细 / 字号）'
+                : '新建白板绘图（滚轮直接调粗细 / 字号）'}
+          </span>
+          <span className="brush-dim">
+            {canvasSize.w} × {canvasSize.h}
+          </span>
+          {isDirty && (
+            <span className="brush-dirty-pill" data-role="brush-dirty-pill">
+              未保存
+            </span>
+          )}
+        </div>
+
+        <div className="brush-top-actions">
+          <div className="brush-zoom-group" aria-label="画布缩放">
+            <button
+              type="button"
+              className="brush-zoom-btn"
+              title="缩小画布 (-)"
+              onClick={() => zoomByFactor(1 / 1.2)}
+            >
+              <ZoomOut size={14} />
+            </button>
+            <button
+              type="button"
+              className="brush-zoom-val"
+              title={`点击复位 100% 居中 (0) · ${modCombo('滚轮')} 缩放画布`}
+              onClick={resetViewport}
+            >
+              {Math.round(viewScale * 100)}%
+            </button>
+            <button
+              type="button"
+              className="brush-zoom-btn"
+              title="放大画布 (+)"
+              onClick={() => zoomByFactor(1.2)}
+            >
+              <ZoomIn size={14} />
+            </button>
+            <button
+              type="button"
+              className="brush-zoom-btn"
+              title="复位居中 (0)"
+              onClick={resetViewport}
+            >
+              <RotateCcw size={13} />
+            </button>
+          </div>
+          <button
+            type="button"
+            className="brush-top-btn"
+            disabled={loading}
+            title="导出本地 PNG"
+            onClick={handleExportLocalPng}
+          >
+            <Download size={14} />
+            <span>导出 PNG</span>
+          </button>
+          <button
+            type="button"
+            className="brush-top-btn"
+            title="快捷键指南 (?)"
+            onClick={() => setShowHud((v) => !v)}
+          >
+            <HelpCircle size={14} />
+            <span>快捷键</span>
+          </button>
+
+          {request.mode === 'annotate-image' ? (
+            <>
+              <button
+                type="button"
+                className="brush-top-btn"
+                data-role="brush-save-copy-btn"
+                disabled={saving || loading}
+                onClick={() => void handleSave(false)}
+              >
+                <CopyPlus size={14} />
+                <span>另存到右侧</span>
+              </button>
+              <button
+                type="button"
+                className="brush-top-btn is-save"
+                data-role="brush-confirm-btn"
+                disabled={saving || loading}
+                onClick={() => void handleSave(true)}
+              >
+                <Check size={15} />
+                <span>{saving ? '保存中...' : '确定覆盖原图'}</span>
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="brush-top-btn is-save"
+              data-role="brush-confirm-btn"
+              disabled={saving || loading}
+              onClick={() => void handleSave(true)}
+            >
+              <Check size={15} />
+              <span>{saving ? '保存中...' : request.mode === 'edit-drawing' ? '确定并更新' : '确定并插入'}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="brush-close-btn"
+            data-role="brush-close-btn"
+            onClick={() => onRequestClose(dirtyRef.current)}
+            title="关闭画板"
+          >
+            <X size={18} />
+          </button>
+        </div>
+      </div>
+
+      {/* Main Canvas Stage (MacBrush scroll-to-resize + ⌘/pinch zoom + Space/Right drag pan) */}
+      <div
+        ref={stageRef}
+        className={`brush-stage${spacePanning || tool === 'pan' ? ' is-hand' : ''}${isPanning ? ' is-panning' : ''}`}
+        onContextMenu={(e) => e.preventDefault()}
+        onPointerDown={handleStagePointerDown}
+        onPointerMove={handleStagePointerMove}
+        onPointerUp={handleStagePointerUp}
+        onPointerCancel={handleStagePointerUp}
+        onPointerLeave={() => {
+          if (hoveredIdRef.current) {
+            hoveredIdRef.current = null;
+            renderOverlay();
+          }
+        }}
+      >
+        {loading && !request.initialViewport ? (
+          <div className="brush-loading">正在加载画板...</div>
+        ) : (
+          <div
+            className="brush-canvas-frame is-viewport-canvas"
+            style={{
+              width: '100%',
+              height: '100%',
+            }}
+          >
+            {!canvasReady && request.initialViewport && (
+              <img
+                src={request.initialViewport.previewSrc}
+                alt=""
+                className="brush-preview-underlay"
+                draggable={false}
+              />
+            )}
+            <canvas
+              ref={canvasRef}
+              className={`brush-canvas tool-${tool}${spacePanning ? ' is-hand' : ''}${isPanning ? ' is-panning' : ''}`}
+              style={{
+                width: '100%',
+                height: '100%',
+                opacity: canvasReady ? 1 : 0,
+              }}
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={handlePointerUp}
+              onPointerCancel={handlePointerUp}
+              onDoubleClick={handleCanvasDoubleClick}
+            />
+            {inlineInput.visible && (() => {
+              const t = getStageTransform();
+              const lx = t.originX + inlineInput.x * t.scaleX - 8 * t.scaleX;
+              const ly = t.originY + inlineInput.y * t.scaleY - 4 * t.scaleY;
+              return (
+                <textarea
+                  ref={textInputRef}
+                  className="brush-inline-input"
+                  rows={inlineLines.length}
+                  placeholder=""
+                  value={inlineInput.value}
+                  style={{
+                    left: `${lx}px`,
+                    top: `${ly}px`,
+                    width: `${inlineWidthPx}px`,
+                    height: `${inlineHeightPx}px`,
+                    color: inlineInput.isRainbow ? '#af52de' : inlineInput.color,
+                    background: inlineNeedsDark ? 'rgba(26,26,33,0.9)' : 'rgba(255,255,255,0.94)',
+                    fontFamily: TEXT_FONT_FAMILY,
+                    fontSize: `${inlineDisplayFs}px`,
+                    lineHeight: 1.34,
+                  }}
+                  onChange={(e) => setInlineInput((cur) => ({ ...cur, value: e.target.value }))}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      commitInlineText();
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      setInlineInput((cur) => ({ ...cur, visible: false, editingId: null, value: '' }));
+                      window.requestAnimationFrame(() => renderCanvas(true));
+                    }
+                    e.stopPropagation();
+                  }}
+                  onBlur={commitInlineText}
+                />
+              );
+            })()}
+          </div>
+        )}
+        <canvas ref={overlayRef} className="brush-overlay-canvas" aria-hidden="true" />
+
+        {/* MacBrush Signature Bottom-Right Minimap & Zoom Locator */}
+        {showMinimap && (
+          <div
+            className={`brush-minimap${boardMode === 'blackboard' ? ' is-dark' : ''}`}
+            data-role="brush-minimap"
+            onPointerDown={(e) => e.stopPropagation()}
+            onWheel={(e) => e.stopPropagation()}
+          >
+            <canvas
+              ref={minimapCanvasRef}
+              className="brush-minimap-canvas"
+              width={168}
+              height={88}
+              onPointerDown={(e) => {
+                if (e.button !== 0) return;
+                e.stopPropagation();
+                minimapMetaRef.current.dragging = true;
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {
+                  // ignore
+                }
+                jumpToMinimapPoint(e.clientX, e.clientY);
+              }}
+              onPointerMove={(e) => {
+                if (!minimapMetaRef.current.dragging) return;
+                e.stopPropagation();
+                jumpToMinimapPoint(e.clientX, e.clientY);
+              }}
+              onPointerUp={(e) => {
+                minimapMetaRef.current.dragging = false;
+                try {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                } catch {
+                  // ignore
+                }
+              }}
+              onPointerCancel={() => {
+                minimapMetaRef.current.dragging = false;
+              }}
+            />
+            <div className="brush-minimap-bar">
+              <button
+                type="button"
+                className="brush-mini-btn"
+                title="缩小画布 (-)"
+                onClick={() => zoomByFactor(1 / 1.25)}
+              >
+                −
+              </button>
+              <button
+                type="button"
+                className="brush-mini-btn is-pct"
+                title="点击回到 100% 居中 (0)"
+                onClick={resetViewport}
+              >
+                {Math.round(viewScale * 100)}%
+              </button>
+              <button
+                type="button"
+                className="brush-mini-btn"
+                title="放大画布 (+)"
+                onClick={() => zoomByFactor(1.25)}
+              >
+                +
+              </button>
+              <button
+                type="button"
+                className="brush-mini-btn is-fit"
+                title={elementCount > 0 ? '适应全部内容' : '回到原点'}
+                onClick={() => (elementCount > 0 ? fitAllContent() : resetViewport())}
+              >
+                {elementCount > 0 ? '适应' : '归位'}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Dedicated Slim Bottom Toolbar Bar (never overlaps canvas) */}
+      <div className="brush-dock-bar">
+        <div className="brush-dock">
+        <div className="dock-group">
+          {TOOLS.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              className={`dock-tool${tool === t.id ? ' active' : ''}`}
+              title={`${t.name} (${t.key})`}
+              onClick={() => setTool(t.id)}
+            >
+              <svg viewBox="0 0 24 24" dangerouslySetInnerHTML={{ __html: t.svg }} />
+            </button>
+          ))}
+        </div>
+
+        <span className="dock-sep" />
+
+        <div className="dock-group">
+          {MACBRUSH_COLORS.map((c) => (
+            <button
+              key={c.id}
+              type="button"
+              className={`dock-color${c.rainbow ? ' rainbow' : ''}${c.hex === '#fbfbfd' ? ' is-light' : ''}${!useCustomColor && colorIdx === c.id ? ' active' : ''}`}
+              style={!c.rainbow ? { background: c.hex } : undefined}
+              title={`${c.name} (${c.key})`}
+              onClick={() => {
+                setUseCustomColor(false);
+                setColorIdx(c.id);
+                setBrushColorOpen(false);
+                applyColorToActive(c.hex, c.rainbow);
+              }}
+            />
+          ))}
+          <button
+            ref={brushColorBtnRef}
+            type="button"
+            className={`dock-palette-btn${useCustomColor || brushColorOpen ? ' active' : ''}`}
+            data-role="brush-color-matrix-btn"
+            title="更多画笔颜色（色板矩阵）"
+            onClick={() => {
+              if (!brushColorOpen && brushColorBtnRef.current) {
+                const r = brushColorBtnRef.current.getBoundingClientRect();
+                const left = Math.max(
+                  12,
+                  Math.min(window.innerWidth - 292, Math.round(r.left + r.width / 2 - 140))
+                );
+                setBrushPickerPos({ left });
+              }
+              setBrushColorOpen((v) => !v);
+            }}
+          >
+            <Palette size={14} />
+            <span
+              className="dock-palette-swatch"
+              style={{ background: useCustomColor ? customHex : activeDotColor }}
+            />
+          </button>
+        </div>
+
+        <span className="dock-sep" />
+
+        <div className="dock-group">
+          {!baseImgFileName && (
+            <button
+              type="button"
+              className="dock-tool"
+              data-role="brush-board-toggle"
+              title={
+                boardMode === 'whiteboard'
+                  ? '当前白板点阵 · 点击切换黑板 (B)'
+                  : '当前黑板点阵 · 点击切换白板 (W)'
+              }
+              onClick={cycleBoard}
+            >
+              {boardMode === 'whiteboard' ? <Moon size={15} /> : <Sun size={15} />}
+            </button>
+          )}
+          <button
+            type="button"
+            className="dock-tool"
+            title={`撤销 (${modCombo('Z')})`}
+            disabled={historyMeta.undo === 0}
+            onClick={doUndo}
+          >
+            <Undo2 size={15} />
+          </button>
+          <button
+            type="button"
+            className="dock-tool"
+            title={`重做 (${modShiftCombo('Z')})`}
+            disabled={historyMeta.redo === 0}
+            onClick={doRedo}
+          >
+            <Redo2 size={15} />
+          </button>
+          <button
+            type="button"
+            className="dock-tool is-danger"
+            data-role="brush-clear-btn"
+            title={elementCount > 0 ? '清空画板（会弹出确认）' : '画板暂无内容'}
+            disabled={elementCount === 0}
+            onClick={() => {
+              if (elementsRef.current.length > 0) setConfirmClearOpen(true);
+            }}
+          >
+            <Trash2 size={15} />
+          </button>
+        </div>
+      </div>
+      </div>
+
+      {confirmClearOpen && (
+        <ConfirmModal
+          title="清空当前画板？"
+          message={`当前画板上的全部绘制内容（共 ${elementCount} 项）将被清空。\n清空后仍可使用 ${modCombo('Z')} 撤销恢复。`}
+          confirmText="确认清空"
+          danger
+          onCancel={() => setConfirmClearOpen(false)}
+          onConfirm={() => {
+            setConfirmClearOpen(false);
+            doClear();
+          }}
+        />
+      )}
+
+      {/* Brush Color Matrix Popover */}
+      {brushColorOpen && (
+        <ColorMatrixPopover
+          ref={brushPickerRef}
+          className="color-matrix-popover brush-color-matrix-popover"
+          style={{ left: `${brushPickerPos.left}px` }}
+          selectedColor={useCustomColor ? customHex : activeDotColor}
+          customColors={customBrushColors}
+          customLabel="自定义画笔颜色"
+          onSelectColor={(hex) => {
+            setCustomHex(hex);
+            setUseCustomColor(true);
+            setBrushColorOpen(false);
+            applyColorToActive(hex, false);
+          }}
+          onPreviewCustomColor={(hex) => {
+            setCustomHex(hex);
+            setUseCustomColor(true);
+            applyColorToActive(hex, false);
+          }}
+          onCommitCustomColor={(hex) => {
+            setCustomHex(hex);
+            setUseCustomColor(true);
+            applyColorToActive(hex, false);
+            setCustomBrushColors(
+              pushCustomColor('sapphire_custom_brush_colors', hex, DEFAULT_CUSTOM_BRUSH_COLORS)
+            );
+          }}
+        />
+      )}
+
+      {/* Shortcuts HUD */}
+      {showHud && (
+        <div className="brush-hud" onClick={() => setShowHud(false)}>
+          <div className="brush-hud-card" onClick={(e) => e.stopPropagation()}>
+            <div className="hud-head">
+              <h3>MacBrush 引擎快捷键速查</h3>
+              <button type="button" className="icon-btn" onClick={() => setShowHud(false)}>
+                <X size={16} />
+              </button>
+            </div>
+            <div className="hud-grid">
+              <div><kbd>滚轮（空白处）</kbd> 指针位置放大 / 缩小画布</div>
+              <div><kbd>滚轮（悬停图形/文字）</kbd> 直接调整该箭头粗细或字号</div>
+              <div><kbd>{modCombo('滚轮')} / 捏合</kbd> 始终缩放画布</div>
+              <div><kbd>右下角小地图</kbd> 实时定位 · 点击跳转 · 适应全部</div>
+              <div><kbd>Space+左键</kbd> 临时抓手拖动画布</div>
+              <div><kbd>右键 / 中键</kbd> 随时拖拽平移画布</div>
+              <div><kbd>G</kbd> 抓手工具</div>
+              <div><kbd>+ / - / 0</kbd> 放大 / 缩小 / 复位</div>
+              <div><kbd>F / P</kbd> 毛笔（起笔入锋 / 收笔出锋）</div>
+              <div><kbd>H</kbd> 半透明荧光笔</div>
+              <div><kbd>A / I</kbd> 燕尾箭头 / 直线</div>
+              <div><kbd>R / C</kbd> 圆角矩形 / 圆形</div>
+              <div><kbd>T / N</kbd> 胶囊文字（双击可改）/ 序号徽章</div>
+              <div><kbd>M</kbd> 隐私马赛克</div>
+              <div><kbd>V / E</kbd> 选择移动 / 橡皮擦</div>
+              <div><kbd>1 – 9</kbd> 8 预设色 + 彩虹渐变</div>
+              <div><kbd>[ / ]</kbd> 减小 / 增大线宽或字号</div>
+              <div><kbd>Shift</kbd> 15°吸附 / 正圆正方</div>
+              <div><kbd>Alt</kbd> 矩形圆形半透明填充</div>
+              <div><kbd>W / B</kbd> 白板 / 黑板切换</div>
+              <div><kbd>{modCombo('Z')}</kbd> 撤销（Shift 重做）</div>
+              <div><kbd>Del</kbd> 删除选中图形</div>
+              <div><kbd>Esc</kbd> 仅取消选中/弹窗（不会误退画板）</div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

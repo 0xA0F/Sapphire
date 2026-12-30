@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/png" href="./sapphire-icon.png" />
+    <title>Sapphire</title>
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('sapphire_theme') || 'system';
+          var map = {
+            'sapphire-light': 'light',
+            'notion-paper': 'light',
+            'sage-mist': 'light',
+            'rose-dawn': 'light',
+            'obsidian-dark': 'dark',
+            'nord-night': 'dark',
+            'catppuccin-mocha': 'dark',
+            'tokyo-night': 'dark',
+          };
+          var sysDark =
+            window.matchMedia &&
+            window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var preset = map[t]
+            ? t
+            : t === 'light'
+              ? 'sapphire-light'
+              : t === 'dark'
+                ? 'obsidian-dark'
+                : sysDark
+                  ? 'obsidian-dark'
+                  : 'sapphire-light';
+          var polarity = map[preset] || (sysDark ? 'dark' : 'light');
+          document.documentElement.setAttribute('data-theme', polarity);
+          document.documentElement.setAttribute('data-theme-preset', preset);
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
