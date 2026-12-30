@@ -3687,7 +3687,7 @@ body.is-sidebar-dragging * {
 .blog-top-row {
   display: flex;
   align-items: center;
-  height: 40px;
+  height: 38px;
   padding: 0 12px 0 74px;
   flex-shrink: 0;
   -webkit-app-region: drag;
@@ -3971,17 +3971,58 @@ body.is-sidebar-dragging * {
   flex-direction: column;
   min-height: 0;
 }
+.blog-pane-tabbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 38px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-low);
+  flex-shrink: 0;
+  -webkit-app-region: drag;
+}
+.blog-pane-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  max-width: 360px;
+  padding: 0 12px;
+  border-radius: var(--md-sys-shape-corner-full);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+  font-size: 12px;
+  font-weight: 500;
+  -webkit-app-region: no-drag;
+}
+.blog-pane-tab-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.blog-pane-dirty-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--md-sys-color-primary);
+  flex-shrink: 0;
+}
+.blog-pane-tabbar .blog-icon-btn {
+  -webkit-app-region: no-drag;
+}
 .blog-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  height: 44px;
+  height: 38px;
   padding: 0 14px;
   border-bottom: 1px solid var(--md-sys-color-outline-variant);
   background: var(--md-sys-color-surface-container);
   flex-shrink: 0;
-  -webkit-app-region: drag;
 }
 .blog-fmt-group,
 .blog-action-group {
@@ -4067,6 +4108,12 @@ body.is-sidebar-dragging * {
   border-color: transparent;
   background: var(--md-sys-color-primary);
   color: var(--md-sys-color-on-primary);
+}
+.blog-tb-pill.is-synced {
+  border-color: var(--md-sys-color-outline-variant);
+  background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+  opacity: 0.72;
 }
 .blog-tb-pill.is-danger-fill {
   border-color: transparent;

@@ -876,11 +876,10 @@ export const BlogWorkspace: React.FC<Props> = ({
 
         {activeView.kind === 'shuoshuo' && (
           <div className="ss-shell">
-            <div className="ss-topbar">
-              <div className="ss-topbar-title">
-                <MessageSquare size={15} />
-                <span>说说</span>
-                <span className="ss-topbar-sub">{shuoshuos.length} 条动态</span>
+            <div className="blog-pane-tabbar">
+              <div className="blog-pane-tab">
+                <MessageSquare size={12} className="blog-title-ico" />
+                <span className="blog-pane-tab-title">说说 · {shuoshuos.length} 条动态</span>
               </div>
               <button
                 type="button"
@@ -889,7 +888,7 @@ export const BlogWorkspace: React.FC<Props> = ({
                 disabled={loading}
                 onClick={() => void loadAll(true)}
               >
-                <RefreshCw size={14} className={loading ? 'spin' : ''} />
+                <RefreshCw size={13} className={loading ? 'spin' : ''} />
               </button>
             </div>
 
@@ -1060,6 +1059,15 @@ export const BlogWorkspace: React.FC<Props> = ({
 
         {activeView.kind === 'post' && (
           <div className="blog-editor-shell">
+            <div className="blog-pane-tabbar">
+              <div className="blog-pane-tab">
+                <Globe size={12} className="blog-title-ico" />
+                <span className="blog-pane-tab-title">
+                  {title.trim() || (activeView.id === 'new' ? '新建文章' : '无标题')}
+                </span>
+                {dirty && <span className="blog-pane-dirty-dot" title="有未同步修改" />}
+              </div>
+            </div>
             <div className="blog-toolbar">
               <div className="blog-fmt-group">
                 <button type="button" title="撤销" disabled={!editor?.can().undo()} onClick={() => editor?.chain().focus().undo().run()}><Undo2 size={14} /></button>
@@ -1126,19 +1134,33 @@ export const BlogWorkspace: React.FC<Props> = ({
                 <button
                   type="button"
                   className="blog-tb-pill"
-                  disabled={saving}
+                  disabled={saving || (!dirty && status === 'draft' && activeView.id !== 'new')}
+                  title={!dirty && status === 'draft' && activeView.id !== 'new' ? '草稿未修改' : '保存为草稿'}
                   onClick={() => void handleSavePost('draft')}
                 >
                   存稿
                 </button>
                 <button
                   type="button"
-                  className="blog-tb-pill is-primary"
-                  disabled={saving}
+                  className={`blog-tb-pill${dirty || activeView.id === 'new' || status !== 'publish' ? ' is-primary' : ' is-synced'}`}
+                  disabled={saving || (!dirty && status === 'publish' && activeView.id !== 'new')}
+                  title={
+                    !dirty && status === 'publish' && activeView.id !== 'new'
+                      ? '当前内容已与线上一致，无须更新'
+                      : status === 'publish' && activeView.id !== 'new'
+                        ? '推送修改到线上文章'
+                        : '发布为公开文章'
+                  }
                   onClick={() => void handleSavePost('publish')}
                 >
-                  {saving ? <Loader2 size={12} className="spin" /> : <Send size={12} />}
-                  <span>{status === 'publish' && activeView.id !== 'new' ? '更新' : '发布'}</span>
+                  {saving ? <Loader2 size={12} className="spin" /> : dirty || status !== 'publish' || activeView.id === 'new' ? <Send size={12} /> : <Check size={12} />}
+                  <span>
+                    {status === 'publish' && activeView.id !== 'new'
+                      ? dirty
+                        ? '更新'
+                        : '已同步'
+                      : '发布'}
+                  </span>
                 </button>
               </div>
             </div>
