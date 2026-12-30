@@ -2073,6 +2073,9 @@ body.is-sidebar-dragging * {
   gap: 1px;
   flex-shrink: 0;
 }
+.tb-group.tb-group-pills {
+  gap: 6px;
+}
 .tb-divider {
   width: 1px;
   height: 16px;
@@ -2115,7 +2118,8 @@ body.is-sidebar-dragging * {
   padding: 0 6px;
 }
 .fmt-btn.fmt-labeled {
-  padding: 0 7px;
+  gap: 4px;
+  padding: 0 9px;
   border-radius: var(--md-sys-shape-corner-full);
   border: 1px solid var(--md-sys-color-outline-variant);
   background: var(--md-sys-color-surface-container-lowest);

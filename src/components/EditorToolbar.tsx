@@ -19,7 +19,6 @@ import {
   Minus,
   Clock,
   ImagePlus,
-  Paintbrush,
   Code2,
   Sparkles,
 } from 'lucide-react';
@@ -31,6 +30,7 @@ import {
   pushCustomColor,
 } from '../editor/colorUtils';
 import { ColorMatrixPopover } from './ColorMatrixPopover';
+import { CanvasIcon } from './CanvasIcon';
 import { AiAssistantPopover } from './AiAssistantPopover';
 import { modCombo, modShiftCombo } from '../utils/platform';
 
@@ -677,7 +677,7 @@ export const EditorToolbar: React.FC<Props> = ({
       <span className="tb-divider" />
 
       {/* Insert Image, Native MacBrush Studio & AI Writing Assistant */}
-      <div className="tb-group">
+      <div className="tb-group tb-group-pills">
         <button
           type="button"
           className="fmt-btn fmt-labeled"
@@ -695,7 +695,7 @@ export const EditorToolbar: React.FC<Props> = ({
           onMouseDown={(e) => e.preventDefault()}
           onClick={onOpenBrush}
         >
-          <Paintbrush size={15} />
+          <CanvasIcon size={15} />
           <span>绘图</span>
         </button>
         <div className="tb-dropdown-wrap">

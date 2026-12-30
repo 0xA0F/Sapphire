@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { X, ZoomIn, ZoomOut, RotateCcw, PenTool, Paintbrush } from 'lucide-react';
+import { X, ZoomIn, ZoomOut, RotateCcw } from 'lucide-react';
+import { CanvasIcon } from './CanvasIcon';
 import type { MediaViewportState } from '../types';
 
 interface Props {
@@ -222,7 +223,7 @@ export const ImageLightbox: React.FC<Props> = ({
               className="lb-btn is-accent"
               onClick={handleAnnotateClick}
             >
-              {isDrawing ? <Paintbrush size={15} /> : <PenTool size={15} />}
+              <CanvasIcon size={15} />
               <span>{isDrawing ? '编辑绘图' : '标注此图'}</span>
             </button>
           )}

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { NodeViewWrapper, type NodeViewProps } from '@tiptap/react';
-import { Maximize2, Paintbrush, PenTool, RotateCcw } from 'lucide-react';
+import { Maximize2, RotateCcw } from 'lucide-react';
+import { CanvasIcon } from './CanvasIcon';
 import type { NoteImageCallbacks } from '../editor/extensions';
 
 const VIEWPORT_MARGIN_PX = 900;
@@ -339,7 +340,7 @@ export const NoteImageNodeView: React.FC<NodeViewProps> = ({
           onMouseDown={(e) => e.preventDefault()}
           onClick={handleEditOrAnnotate}
         >
-          {isDrawing ? <Paintbrush size={13} /> : <PenTool size={13} />}
+          <CanvasIcon size={13} />
           <span className="note-img-btn-label">{isDrawing ? '编辑绘图' : '标注'}</span>
         </button>
         {customWidth ? (
