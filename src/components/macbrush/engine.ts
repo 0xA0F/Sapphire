@@ -31,6 +31,11 @@ export const MIN_LINE_WIDTH = 1.5;
 export const MAX_LINE_WIDTH = 24;
 export const MIN_FONT_SIZE = 10;
 export const MAX_FONT_SIZE = 96;
+export const MIN_ERASER_SIZE = 6;
+export const MAX_ERASER_SIZE = 96;
+
+export const clampEraserSize = (s: number): number =>
+  Math.min(MAX_ERASER_SIZE, Math.max(MIN_ERASER_SIZE, Math.round(s)));
 
 export const TEXT_PAD_X = 9;
 export const TEXT_PAD_Y = 5;
@@ -168,7 +173,7 @@ export function getTextPillRect(pos: BrushPoint, content: string, fontSize: numb
 }
 
 export function getBounds(el: BrushElement): BrushRect {
-  if ((el.type === 'pen' || el.type === 'highlighter') && el.points?.length) {
+  if ((el.type === 'pen' || el.type === 'highlighter' || el.type === 'eraser') && el.points?.length) {
     let minX = el.points[0].x;
     let maxX = el.points[0].x;
     let minY = el.points[0].y;
@@ -206,6 +211,9 @@ export function getBounds(el: BrushElement): BrushRect {
   if ((el.type === 'rectangle' || el.type === 'ellipse' || el.type === 'mosaic') && el.rect) {
     const pad = Math.max(6, el.width);
     return { x: el.rect.x - pad, y: el.rect.y - pad, w: el.rect.w + pad * 2, h: el.rect.h + pad * 2 };
+  }
+  if (el.type === 'image' && el.rect) {
+    return { x: el.rect.x, y: el.rect.y, w: el.rect.w, h: el.rect.h };
   }
   if (el.type === 'stepBadge' && el.center) {
     const r = stepBadgeRadius(el.width);
@@ -269,7 +277,7 @@ export function hitTest(el: BrushElement, p: BrushPoint, tol = 12): boolean {
     const band = tol / Math.max(1, Math.min(rx, ry));
     return el.filled ? d <= 1 + band : Math.abs(d - 1) <= band;
   }
-  if (el.type === 'mosaic' && el.rect) {
+  if ((el.type === 'mosaic' || el.type === 'image') && el.rect) {
     const r = el.rect;
     return p.x >= r.x - 4 && p.x <= r.x + r.w + 4 && p.y >= r.y - 4 && p.y <= r.y + r.h + 4;
   }
@@ -639,11 +647,17 @@ export function controlPointForMidpoint(start: BrushPoint, end: BrushPoint, mid:
 }
 
 export function isBindableTarget(el: BrushElement): boolean {
-  return el.type === 'rectangle' || el.type === 'ellipse' || el.type === 'text' || el.type === 'stepBadge';
+  return (
+    el.type === 'rectangle' ||
+    el.type === 'ellipse' ||
+    el.type === 'text' ||
+    el.type === 'stepBadge' ||
+    el.type === 'image'
+  );
 }
 
 export function getTargetCoreRect(el: BrushElement): BrushRect | null {
-  if ((el.type === 'rectangle' || el.type === 'ellipse') && el.rect) {
+  if ((el.type === 'rectangle' || el.type === 'ellipse' || el.type === 'image') && el.rect) {
     return el.rect;
   }
   if (el.type === 'text' && el.pos) {
@@ -982,6 +996,113 @@ function drawMosaicElement(ctx: CanvasRenderingContext2D, el: BrushElement) {
   ctx.stroke();
 }
 
+// ===== Pasted image element cache (stores URL ref, never base64 in SQLite) =====
+const canvasImageCache = new Map<string, HTMLImageElement>();
+const canvasImageCallbacks = new Map<string, Set<() => void>>();
+
+export function getCachedCanvasImage(fileName: string): HTMLImageElement | null {
+  const img = canvasImageCache.get(fileName);
+  return img && img.complete && img.naturalWidth > 0 ? img : null;
+}
+
+export function requestCanvasImage(fileName: string, onLoad?: () => void): HTMLImageElement | null {
+  const cached = canvasImageCache.get(fileName);
+  if (cached) {
+    if (cached.complete && cached.naturalWidth > 0) return cached;
+    if (onLoad) {
+      let set = canvasImageCallbacks.get(fileName);
+      if (!set) {
+        set = new Set();
+        canvasImageCallbacks.set(fileName, set);
+      }
+      set.add(onLoad);
+    }
+    return null;
+  }
+  if (typeof Image === 'undefined') return null;
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  canvasImageCache.set(fileName, img);
+  if (onLoad) {
+    const set = new Set<() => void>();
+    set.add(onLoad);
+    canvasImageCallbacks.set(fileName, set);
+  }
+  img.onload = () => {
+    const set = canvasImageCallbacks.get(fileName);
+    canvasImageCallbacks.delete(fileName);
+    if (set) {
+      for (const cb of set) cb();
+    }
+  };
+  img.onerror = () => {
+    canvasImageCache.delete(fileName);
+    canvasImageCallbacks.delete(fileName);
+  };
+  img.src = `/note-img/${encodeURIComponent(fileName)}`;
+  return null;
+}
+
+export function ensureCanvasImageLoaded(fileName: string): Promise<HTMLImageElement | null> {
+  const cached = getCachedCanvasImage(fileName);
+  if (cached) return Promise.resolve(cached);
+  return new Promise((resolve) => {
+    const img = requestCanvasImage(fileName, () => {
+      resolve(getCachedCanvasImage(fileName));
+    });
+    if (img) resolve(img);
+    setTimeout(() => resolve(getCachedCanvasImage(fileName)), 4000);
+  });
+}
+
+function drawImageElement(ctx: CanvasRenderingContext2D, el: BrushElement) {
+  if (!el.rect || !el.imageFileName) return;
+  const r = el.rect;
+  const img = getCachedCanvasImage(el.imageFileName);
+  if (!img) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.16)';
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.4)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(r.x, r.y, r.w, r.h, 4);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+    return;
+  }
+  const nw = img.naturalWidth;
+  const nh = img.naturalHeight;
+  const crop = el.crop || { x: 0, y: 0, w: 1, h: 1 };
+  const sx = Math.max(0, Math.min(nw - 1, crop.x * nw));
+  const sy = Math.max(0, Math.min(nh - 1, crop.y * nh));
+  const sw = Math.max(1, Math.min(nw - sx, crop.w * nw));
+  const sh = Math.max(1, Math.min(nh - sy, crop.h * nh));
+  ctx.drawImage(img, sx, sy, sw, sh, r.x, r.y, r.w, r.h);
+}
+
+function drawEraserBody(ctx: CanvasRenderingContext2D, el: BrushElement) {
+  const pts = el.points;
+  if (!pts || !pts.length) return;
+  const diameter = Math.max(2, el.width);
+  ctx.save();
+  ctx.globalCompositeOperation = 'destination-out';
+  ctx.fillStyle = '#000000';
+  ctx.strokeStyle = '#000000';
+  if (pts.length === 1) {
+    ctx.beginPath();
+    ctx.arc(pts[0].x, pts[0].y, diameter * 0.5, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    ctx.lineWidth = diameter;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    traceSmoothPath(ctx, pts);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
 export function drawElement(
   ctx: CanvasRenderingContext2D,
   el: BrushElement,
@@ -996,6 +1117,9 @@ export function drawElement(
     case 'highlighter':
       if (el.isRainbow) drawWithRainbow(ctx, el, 0.4, (c) => drawHighlighterBody(c, el, '#ffffff', true));
       else drawHighlighterBody(ctx, el, el.color, false);
+      break;
+    case 'eraser':
+      drawEraserBody(ctx, el);
       break;
     case 'line':
       if (el.isRainbow) drawWithRainbow(ctx, el, 1, (c) => drawLineBody(c, el, '#ffffff'));
@@ -1022,10 +1146,13 @@ export function drawElement(
     case 'mosaic':
       drawMosaicElement(ctx, el);
       break;
+    case 'image':
+      drawImageElement(ctx, el);
+      break;
   }
   ctx.restore();
 
-  if (selected && el.type !== 'arrow' && el.type !== 'line') {
+  if (selected && el.type !== 'arrow' && el.type !== 'line' && el.type !== 'image' && el.type !== 'eraser') {
     drawSelectionRing(ctx, el, false);
   }
 }

@@ -10,6 +10,7 @@ import {
   Moon,
   Sun,
   Download,
+  Crop,
   ZoomIn,
   ZoomOut,
   RotateCcw,
@@ -36,6 +37,7 @@ import { modCombo, modShiftCombo } from '../utils/platform';
 import {
   MACBRUSH_COLORS,
   TEXT_FONT_FAMILY,
+  clampEraserSize,
   clampFontSize,
   clampLineWidth,
   colorNeedsDarkBg,
@@ -45,11 +47,14 @@ import {
   drawElement,
   drawSelectionRing,
   drawTextSizePreview,
+  ensureCanvasImageLoaded,
   findNearestBindable,
   getBounds,
+  getCachedCanvasImage,
   getMidpointOnLineOrArrow,
   hitTest,
   makeRect,
+  requestCanvasImage,
   resolveBoundPoint,
   snapLine,
   translateEl,
@@ -120,6 +125,47 @@ function uid() {
   return `el-${Date.now()}-${++seq}`;
 }
 
+function pointInPolygon(pt: BrushPoint, poly: BrushPoint[]): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i].x;
+    const yi = poly[i].y;
+    const xj = poly[j].x;
+    const yj = poly[j].y;
+    const intersect =
+      yi > pt.y !== yj > pt.y &&
+      pt.x < ((xj - xi) * (pt.y - yi)) / (yj - yi || 1e-9) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function elementInsideLasso(el: BrushElement, poly: BrushPoint[]): boolean {
+  if (el.type === 'eraser' || poly.length < 3) return false;
+  if ((el.type === 'pen' || el.type === 'highlighter') && el.points?.length) {
+    const pts = el.points;
+    const step = Math.max(1, Math.floor(pts.length / 40));
+    let inside = 0;
+    let total = 0;
+    for (let i = 0; i < pts.length; i += step) {
+      total++;
+      if (pointInPolygon(pts[i], poly)) inside++;
+    }
+    return total > 0 && inside / total >= 0.5;
+  }
+  if ((el.type === 'arrow' || el.type === 'line') && el.start && el.end) {
+    const mid = getMidpointOnLineOrArrow(el);
+    let hits = 0;
+    if (pointInPolygon(el.start, poly)) hits++;
+    if (pointInPolygon(mid, poly)) hits++;
+    if (pointInPolygon(el.end, poly)) hits++;
+    return hits >= 2;
+  }
+  const b = getBounds(el);
+  if (b.w <= 0 && b.h <= 0) return false;
+  return pointInPolygon({ x: b.x + b.w * 0.5, y: b.y + b.h * 0.5 }, poly);
+}
+
 interface InlineTextState {
   visible: boolean;
   editingId: string | null;
@@ -156,6 +202,7 @@ export const BrushModal: React.FC<Props> = ({
 
   const [lineWidth, setLineWidth] = useState<number>(4);
   const [textFontSize, setTextFontSize] = useState<number>(22);
+  const [eraserSize, setEraserSize] = useState<number>(22);
   const [strokeStyle, setStrokeStyle] = useState<BrushStrokeStyle>('solid');
   const [showBindHint, setShowBindHint] = useState(false);
   const [boardMode, setBoardMode] = useState<BoardMode>('whiteboard');
@@ -167,6 +214,18 @@ export const BrushModal: React.FC<Props> = ({
   const [isPanning, setIsPanning] = useState(false);
   const [showHud, setShowHud] = useState(false);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+  const [croppingId, setCroppingId] = useState<string | null>(null);
+  const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
+  const croppingIdRef = useRef<string | null>(null);
+  croppingIdRef.current = croppingId;
+  const imageHandleDragRef = useRef<{
+    elementId: string;
+    mode: 'resize' | 'crop';
+    handle: 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'w' | 'e';
+    startRect: { x: number; y: number; w: number; h: number };
+    startCrop: { x: number; y: number; w: number; h: number };
+    fullRect: { x: number; y: number; w: number; h: number };
+  } | null>(null);
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(true);
   const [canvasReady, setCanvasReady] = useState(false);
@@ -192,7 +251,11 @@ export const BrushModal: React.FC<Props> = ({
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const layerCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayRef = useRef<HTMLCanvasElement | null>(null);
+  const cursorStageRef = useRef<{ x: number; y: number } | null>(null);
+  const eraserSizeRef = useRef<number>(22);
+  eraserSizeRef.current = eraserSize;
   const minimapCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const minimapMetaRef = useRef({
     worldX: 0,
@@ -209,6 +272,8 @@ export const BrushModal: React.FC<Props> = ({
   const undoRef = useRef<BrushElement[][]>([]);
   const redoRef = useRef<BrushElement[][]>([]);
   const selectedIdRef = useRef<string | null>(null);
+  const selectedIdsRef = useRef<Set<string>>(new Set());
+  const lassoRef = useRef<{ points: BrushPoint[]; baseIds: string[] } | null>(null);
   const hoveredIdRef = useRef<string | null>(null);
   const handleDragRef = useRef<{ elementId: string; handle: 'start' | 'mid' | 'end' } | null>(null);
   const bindPreviewRef = useRef<{ target: BrushElement; point: BrushPoint } | null>(null);
@@ -359,17 +424,78 @@ export const BrushModal: React.FC<Props> = ({
       }
 
       // 2. Render EVERY annotation as crisp native vectors in zoomed world space!
-      ctx.save();
-      ctx.setTransform(dpr * scaleX, 0, 0, dpr * scaleY, dpr * originX, dpr * originY);
+      // When any path-eraser stroke exists, composite annotations onto a transparent offscreen layer
+      // so `destination-out` erases ONLY drawn pixels — never the dot grid or base screenshot!
       const editingId = inlineInputRef.current.visible ? inlineInputRef.current.editingId : null;
-      for (const el of elementsRef.current) {
-        if (editingId && el.id === editingId) continue;
-        drawElement(ctx, el, includeSelection && el.id === selectedIdRef.current);
+      const cropActiveId = croppingIdRef.current;
+      const hasEraser =
+        elementsRef.current.some((el) => el.type === 'eraser') ||
+        activeElRef.current?.type === 'eraser';
+
+      const drawAnnotationLayer = (targetCtx: CanvasRenderingContext2D, withSel: boolean) => {
+        targetCtx.save();
+        targetCtx.setTransform(dpr * scaleX, 0, 0, dpr * scaleY, dpr * originX, dpr * originY);
+        for (const el of elementsRef.current) {
+          if (editingId && el.id === editingId) continue;
+          if (el.type === 'image' && el.imageFileName) {
+            const cached = getCachedCanvasImage(el.imageFileName);
+            if (!cached) {
+              requestCanvasImage(el.imageFileName, () => {
+                window.requestAnimationFrame(() => renderCanvasRef.current(true));
+              });
+            } else if (cropActiveId === el.id && el.rect) {
+              // Draw ghosted full uncropped image underneath so user sees exactly what is trimmed
+              const c = el.crop || { x: 0, y: 0, w: 1, h: 1 };
+              const fullW = el.rect.w / Math.max(0.01, c.w);
+              const fullH = el.rect.h / Math.max(0.01, c.h);
+              const fullX = el.rect.x - c.x * fullW;
+              const fullY = el.rect.y - c.y * fullH;
+              targetCtx.save();
+              targetCtx.globalAlpha = 0.28;
+              targetCtx.drawImage(cached, fullX, fullY, fullW, fullH);
+              targetCtx.restore();
+            }
+          }
+          drawElement(targetCtx, el, withSel && selectedIdsRef.current.has(el.id));
+        }
+        if (activeElRef.current) {
+          drawElement(targetCtx, activeElRef.current, false);
+        }
+        targetCtx.restore();
+      };
+
+      if (hasEraser) {
+        if (!layerCanvasRef.current) layerCanvasRef.current = document.createElement('canvas');
+        const layer = layerCanvasRef.current;
+        if (layer.width !== pw || layer.height !== ph) {
+          layer.width = pw;
+          layer.height = ph;
+        }
+        const lctx = layer.getContext('2d');
+        if (lctx) {
+          lctx.setTransform(1, 0, 0, 1, 0, 0);
+          lctx.clearRect(0, 0, pw, ph);
+          drawAnnotationLayer(lctx, false);
+          ctx.save();
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.drawImage(layer, 0, 0);
+          ctx.restore();
+        }
+        // Draw selection rings AFTER compositing so eraser strokes never cut through UI outlines
+        if (includeSelection && selectedIdsRef.current.size > 0) {
+          ctx.save();
+          ctx.setTransform(dpr * scaleX, 0, 0, dpr * scaleY, dpr * originX, dpr * originY);
+          for (const el of elementsRef.current) {
+            if (!selectedIdsRef.current.has(el.id)) continue;
+            if (el.type !== 'arrow' && el.type !== 'line' && el.type !== 'image' && el.type !== 'eraser') {
+              drawSelectionRing(ctx, el, false);
+            }
+          }
+          ctx.restore();
+        }
+      } else {
+        drawAnnotationLayer(ctx, includeSelection);
       }
-      if (activeElRef.current) {
-        drawElement(ctx, activeElRef.current, false);
-      }
-      ctx.restore();
     },
     [getStageTransform]
   );
@@ -391,6 +517,7 @@ export const BrushModal: React.FC<Props> = ({
       let elMaxX = -Infinity;
       let elMaxY = -Infinity;
       for (const el of elementsRef.current) {
+        if (el.type === 'eraser') continue;
         const b = getBounds(el);
         if (!Number.isFinite(b.x) || !Number.isFinite(b.y) || b.w <= 0 || b.h <= 0) continue;
         elMinX = Math.min(elMinX, b.x);
@@ -453,12 +580,30 @@ export const BrushModal: React.FC<Props> = ({
     }
 
     // 2. Render all vector elements cleanly scaled into the safe PNG buffer
-    ctx.save();
-    ctx.setTransform(exportScale, 0, 0, exportScale, -exX * exportScale, -exY * exportScale);
-    for (const el of elementsRef.current) {
-      drawElement(ctx, el, false);
+    const hasExportEraser = elementsRef.current.some((el) => el.type === 'eraser');
+    if (hasExportEraser) {
+      const layer = document.createElement('canvas');
+      layer.width = pw;
+      layer.height = ph;
+      const lctx = layer.getContext('2d');
+      if (lctx) {
+        lctx.setTransform(exportScale, 0, 0, exportScale, -exX * exportScale, -exY * exportScale);
+        for (const el of elementsRef.current) {
+          drawElement(lctx, el, false);
+        }
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.drawImage(layer, 0, 0);
+        ctx.restore();
+      }
+    } else {
+      ctx.save();
+      ctx.setTransform(exportScale, 0, 0, exportScale, -exX * exportScale, -exY * exportScale);
+      for (const el of elementsRef.current) {
+        drawElement(ctx, el, false);
+      }
+      ctx.restore();
     }
-    ctx.restore();
     return out;
   }, []);
 
@@ -482,7 +627,7 @@ export const BrushModal: React.FC<Props> = ({
 
     // 1. Subtle hover ring on hovered annotation (crisp zoomed world-space transform)
     const hovId = hoveredIdRef.current;
-    if (hovId && hovId !== selectedIdRef.current && !dragStateRef.current.isDown) {
+    if (hovId && !selectedIdsRef.current.has(hovId) && !dragStateRef.current.isDown) {
       const target = elementsRef.current.find((el) => el.id === hovId);
       if (target) {
         ctx.save();
@@ -536,7 +681,195 @@ export const BrushModal: React.FC<Props> = ({
         ctx.fill();
         ctx.stroke();
         ctx.restore();
+      } else if (selEl && selEl.type === 'image' && selEl.rect) {
+        const r = selEl.rect;
+        const x1 = originX + r.x * scaleX;
+        const y1 = originY + r.y * scaleY;
+        const x2 = originX + (r.x + r.w) * scaleX;
+        const y2 = originY + (r.y + r.h) * scaleY;
+        const mx = (x1 + x2) / 2;
+        const my = (y1 + y2) / 2;
+        const isCropping = croppingIdRef.current === selEl.id;
+
+        ctx.save();
+        if (isCropping) {
+          // Rule-of-thirds guides + bold border + 8 crop handles (4 corners + 4 edges)
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
+          ctx.lineWidth = 0.8;
+          ctx.beginPath();
+          ctx.moveTo(x1 + (x2 - x1) / 3, y1);
+          ctx.lineTo(x1 + (x2 - x1) / 3, y2);
+          ctx.moveTo(x1 + ((x2 - x1) * 2) / 3, y1);
+          ctx.lineTo(x1 + ((x2 - x1) * 2) / 3, y2);
+          ctx.moveTo(x1, y1 + (y2 - y1) / 3);
+          ctx.lineTo(x2, y1 + (y2 - y1) / 3);
+          ctx.moveTo(x1, y1 + ((y2 - y1) * 2) / 3);
+          ctx.lineTo(x2, y1 + ((y2 - y1) * 2) / 3);
+          ctx.stroke();
+
+          ctx.strokeStyle = '#3b82f6';
+          ctx.lineWidth = 2;
+          ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+
+          // 4 bold L-corner crop brackets
+          const arm = Math.max(10, Math.min(20, Math.min(x2 - x1, y2 - y1) * 0.25));
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 3.5;
+          ctx.lineCap = 'square';
+          ctx.beginPath();
+          ctx.moveTo(x1, y1 + arm); ctx.lineTo(x1, y1); ctx.lineTo(x1 + arm, y1);
+          ctx.moveTo(x2 - arm, y1); ctx.lineTo(x2, y1); ctx.lineTo(x2, y1 + arm);
+          ctx.moveTo(x1, y2 - arm); ctx.lineTo(x1, y2); ctx.lineTo(x1 + arm, y2);
+          ctx.moveTo(x2 - arm, y2); ctx.lineTo(x2, y2); ctx.lineTo(x2, y2 - arm);
+          ctx.stroke();
+          ctx.strokeStyle = '#2563eb';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+
+          // 4 edge midpoint pill bars (top / bottom / left / right)
+          ctx.fillStyle = '#2563eb';
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 1.5;
+          for (const [bx, by, bw, bh] of [
+            [mx - 11, y1 - 3, 22, 6],
+            [mx - 11, y2 - 3, 22, 6],
+            [x1 - 3, my - 11, 6, 22],
+            [x2 - 3, my - 11, 6, 22],
+          ]) {
+            ctx.beginPath();
+            ctx.roundRect(bx, by, bw, bh, 3);
+            ctx.fill();
+            ctx.stroke();
+          }
+        } else {
+          // Normal select mode: crisp hairline border + 4 corner proportional resize handles
+          ctx.strokeStyle = '#3b82f6';
+          ctx.lineWidth = 1.4;
+          ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+          ctx.fillStyle = '#ffffff';
+          ctx.strokeStyle = '#2563eb';
+          ctx.lineWidth = 1.8;
+          for (const [hx, hy] of [
+            [x1, y1],
+            [x2, y1],
+            [x1, y2],
+            [x2, y2],
+          ]) {
+            ctx.beginPath();
+            ctx.roundRect(hx - 4.5, hy - 4.5, 9, 9, 2);
+            ctx.fill();
+            ctx.stroke();
+          }
+        }
+        ctx.restore();
       }
+    }
+
+    // 1d. Multi-selection group bounding box + individual outline for arrows/lines/images
+    if (selectedIdsRef.current.size > 1) {
+      let gMinX = Infinity;
+      let gMinY = Infinity;
+      let gMaxX = -Infinity;
+      let gMaxY = -Infinity;
+      ctx.save();
+      for (const el of elementsRef.current) {
+        if (!selectedIdsRef.current.has(el.id)) continue;
+        const b = getBounds(el);
+        if (!Number.isFinite(b.x) || b.w <= 0 || b.h <= 0) continue;
+        gMinX = Math.min(gMinX, b.x);
+        gMinY = Math.min(gMinY, b.y);
+        gMaxX = Math.max(gMaxX, b.x + b.w);
+        gMaxY = Math.max(gMaxY, b.y + b.h);
+        if (el.type === 'arrow' || el.type === 'line' || el.type === 'image') {
+          ctx.strokeStyle = 'rgba(59, 130, 246, 0.55)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 3]);
+          ctx.strokeRect(
+            originX + b.x * scaleX,
+            originY + b.y * scaleY,
+            b.w * scaleX,
+            b.h * scaleY
+          );
+        }
+      }
+      if (Number.isFinite(gMinX)) {
+        const pad = 6;
+        const sx = originX + gMinX * scaleX - pad;
+        const sy = originY + gMinY * scaleY - pad;
+        const swBox = (gMaxX - gMinX) * scaleX + pad * 2;
+        const shBox = (gMaxY - gMinY) * scaleY + pad * 2;
+        ctx.fillStyle = 'rgba(59, 130, 246, 0.045)';
+        ctx.strokeStyle = '#3b82f6';
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash([5, 4]);
+        ctx.fillRect(sx, sy, swBox, shBox);
+        ctx.strokeRect(sx, sy, swBox, shBox);
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#3b82f6';
+        ctx.lineWidth = 1.4;
+        for (const [cx, cy] of [
+          [sx, sy],
+          [sx + swBox, sy],
+          [sx, sy + shBox],
+          [sx + swBox, sy + shBox],
+        ]) {
+          ctx.beginPath();
+          ctx.rect(cx - 3.5, cy - 3.5, 7, 7);
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+
+    // 1e. Live freehand lasso selection loop
+    if (lassoRef.current && lassoRef.current.points.length >= 2) {
+      const pts = lassoRef.current.points;
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(originX + pts[0].x * scaleX, originY + pts[0].y * scaleY);
+      for (let i = 1; i < pts.length; i++) {
+        ctx.lineTo(originX + pts[i].x * scaleX, originY + pts[i].y * scaleY);
+      }
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(59, 130, 246, 0.10)';
+      ctx.fill();
+      ctx.strokeStyle = '#3b82f6';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([5, 4]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      // Start point anchor dot
+      ctx.fillStyle = '#3b82f6';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(originX + pts[0].x * scaleX, originY + pts[0].y * scaleY, 3.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 1f. Circular live eraser cursor ring (visible on both light and dark boards)
+    if (toolRef.current === 'eraser' && cursorStageRef.current) {
+      const { x: cx, y: cy } = cursorStageRef.current;
+      const r = clampEraserSize(eraserSizeRef.current) * 0.5;
+      ctx.save();
+      ctx.fillStyle =
+        boardModeRef.current === 'blackboard'
+          ? 'rgba(255, 255, 255, 0.14)'
+          : 'rgba(15, 23, 42, 0.08)';
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.72)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.restore();
     }
 
     // 2. Floating MacBrush live cursor size pill (dot + 4.5px or Aa 24pt)
@@ -645,6 +978,7 @@ export const BrushModal: React.FC<Props> = ({
     let maxY = Math.max(ch, vpY + vpH);
 
     for (const el of elementsRef.current) {
+      if (el.type === 'eraser') continue;
       if (el.points?.length) {
         for (const p of el.points) {
           if (p.x < minX) minX = p.x;
@@ -709,6 +1043,7 @@ export const BrushModal: React.FC<Props> = ({
 
     // Mini element thumbnails
     for (const el of elementsRef.current) {
+      if (el.type === 'eraser') continue;
       const col = el.isRainbow ? '#af52de' : el.color;
       if ((el.type === 'pen' || el.type === 'highlighter') && el.points?.length) {
         ctx.strokeStyle = col;
@@ -776,6 +1111,7 @@ export const BrushModal: React.FC<Props> = ({
     }
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (const el of els) {
+      if (el.type === 'eraser') continue;
       if (el.points?.length) {
         for (const p of el.points) {
           minX = Math.min(minX, p.x); minY = Math.min(minY, p.y);
@@ -906,20 +1242,83 @@ export const BrushModal: React.FC<Props> = ({
     markDirty(true);
   }, [syncHistory, markDirty]);
 
+  const setSelection = useCallback((ids: Iterable<string>) => {
+    const next = new Set(ids);
+    selectedIdsRef.current = next;
+    if (next.size === 1) {
+      const lone = Array.from(next)[0];
+      selectedIdRef.current = lone;
+      const el = elementsRef.current.find((x) => x.id === lone);
+      setSelectedImageId(el?.type === 'image' ? lone : null);
+    } else {
+      selectedIdRef.current = null;
+      setSelectedImageId(null);
+    }
+  }, []);
+
+  const getGroupBounds = useCallback((ids: Set<string>) => {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const el of elementsRef.current) {
+      if (!ids.has(el.id)) continue;
+      const b = getBounds(el);
+      if (!Number.isFinite(b.x) || b.w <= 0 || b.h <= 0) continue;
+      minX = Math.min(minX, b.x);
+      minY = Math.min(minY, b.y);
+      maxX = Math.max(maxX, b.x + b.w);
+      maxY = Math.max(maxY, b.y + b.h);
+    }
+    if (!Number.isFinite(minX)) return null;
+    return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+  }, []);
+
+  const cloneElementsWithBindings = useCallback((sourceIds: Iterable<string>): BrushElement[] => {
+    const idSet = new Set(sourceIds);
+    const originals = elementsRef.current.filter((el) => idSet.has(el.id));
+    if (!originals.length) return [];
+    const idMap = new Map<string, string>();
+    for (const orig of originals) idMap.set(orig.id, uid());
+    return originals.map((orig) => {
+      const copy: BrushElement = JSON.parse(JSON.stringify(orig));
+      copy.id = idMap.get(orig.id)!;
+      copy.createdAt = nowSec();
+      if (copy.startBinding) {
+        const mapped = idMap.get(copy.startBinding.elementId);
+        if (mapped) copy.startBinding = { ...copy.startBinding, elementId: mapped };
+        else copy.startBinding = undefined;
+      }
+      if (copy.endBinding) {
+        const mapped = idMap.get(copy.endBinding.elementId);
+        if (mapped) copy.endBinding = { ...copy.endBinding, elementId: mapped };
+        else copy.endBinding = undefined;
+      }
+      return copy;
+    });
+  }, []);
+
   const applyColorToActive = useCallback(
     (color: string, isRainbow: boolean) => {
       if (inlineInputRef.current.visible) {
         setInlineInput((cur) => ({ ...cur, color, isRainbow }));
         return;
       }
-      const selId = selectedIdRef.current;
-      if (!selId) return;
-      const el = elementsRef.current.find((x) => x.id === selId);
-      if (!el || el.type === 'mosaic') return;
-      if (el.color.toLowerCase() === color.toLowerCase() && Boolean(el.isRainbow) === isRainbow) return;
+      const ids = selectedIdsRef.current;
+      if (!ids.size) return;
+      const targets = elementsRef.current.filter(
+        (x) =>
+          ids.has(x.id) &&
+          x.type !== 'mosaic' &&
+          x.type !== 'image' &&
+          (x.color.toLowerCase() !== color.toLowerCase() || Boolean(x.isRainbow) !== isRainbow)
+      );
+      if (!targets.length) return;
       pushUndo();
-      el.color = color;
-      el.isRainbow = isRainbow;
+      for (const el of targets) {
+        el.color = color;
+        el.isRainbow = isRainbow;
+      }
       renderCanvas(true);
       renderOverlay();
       renderMinimap();
@@ -950,13 +1349,20 @@ export const BrushModal: React.FC<Props> = ({
       textFontSizeRef.current = nextFs;
       setTextFontSize(nextFs);
       showCursorPreview('text', nextFs, cx, cy);
-    } else if (toolRef.current !== 'mosaic' && toolRef.current !== 'pan' && toolRef.current !== 'eraser') {
+    } else if (toolRef.current === 'eraser') {
+      const nextEs = clampEraserSize(eraserSizeRef.current + delta * 4);
+      eraserSizeRef.current = nextEs;
+      setEraserSize(nextEs);
+      const pos = cursorStageRef.current;
+      showCursorPreview('brush', nextEs, pos ? (sr?.left || 0) + pos.x : cx, pos ? (sr?.top || 0) + pos.y : cy, '#64748b', false);
+      renderOverlay();
+    } else if (toolRef.current !== 'mosaic' && toolRef.current !== 'pan') {
       const nextW = clampLineWidth(lineWidthRef.current + delta * 0.5);
       lineWidthRef.current = nextW;
       setLineWidth(nextW);
       showCursorPreview('brush', nextW, cx, cy);
     }
-  }, [showCursorPreview]);
+  }, [renderOverlay, showCursorPreview]);
 
   const clientToCanvasPoint = useCallback(
     (clientX: number, clientY: number): BrushPoint | null => {
@@ -976,6 +1382,7 @@ export const BrushModal: React.FC<Props> = ({
       const tol = Math.max(6, Math.round(12 / Math.max(0.75, viewScaleRef.current)));
       for (let i = elementsRef.current.length - 1; i >= 0; i--) {
         const el = elementsRef.current[i];
+        if (el.type === 'eraser') continue;
         if (preferTextOnly && el.type !== 'text') continue;
         if (el.type === 'mosaic' && toolRef.current !== 'select' && toolRef.current !== 'eraser') continue;
         if (hitTest(el, pt, tol)) return i;
@@ -1027,7 +1434,7 @@ export const BrushModal: React.FC<Props> = ({
 
       if (targetIdx < 0) return false;
       const el = elementsRef.current[targetIdx];
-      if (el.type === 'mosaic') return false;
+      if (el.type === 'mosaic' || el.type === 'image') return false;
 
       const now = nowSec();
       if (lastResizeRef.current.id !== el.id || now - lastResizeRef.current.at > 0.65) {
@@ -1303,12 +1710,17 @@ export const BrushModal: React.FC<Props> = ({
 
   // Clear selection when switching away from Select tool so picking a new tool's color won't mutate the old shape
   useEffect(() => {
-    if (tool !== 'select' && selectedIdRef.current) {
-      selectedIdRef.current = null;
+    if (tool !== 'select' && (selectedIdsRef.current.size > 0 || croppingIdRef.current || lassoRef.current)) {
+      setSelection([]);
+      lassoRef.current = null;
+      setCroppingId(null);
+      croppingIdRef.current = null;
       renderCanvas(true);
       renderOverlay();
+    } else if (tool !== 'eraser') {
+      renderOverlay();
     }
-  }, [tool, renderCanvas, renderOverlay]);
+  }, [tool, renderCanvas, renderOverlay, setSelection]);
 
   const openInlineTextEditor = useCallback(
     (
@@ -1359,7 +1771,11 @@ export const BrushModal: React.FC<Props> = ({
           pushUndo();
           elementsRef.current = elementsRef.current.filter((el) => el.id !== editingId);
           detachBindingsTo(editingId);
-          if (selectedIdRef.current === editingId) selectedIdRef.current = null;
+          if (selectedIdsRef.current.has(editingId)) {
+            const next = new Set(selectedIdsRef.current);
+            next.delete(editingId);
+            setSelection(next);
+          }
         } else {
           if (existing.text !== text || existing.fontSize !== cur.fontSize) {
             pushUndo();
@@ -1391,7 +1807,7 @@ export const BrushModal: React.FC<Props> = ({
 
     // Match Obsidian/Excalidraw flow: after finishing text, auto-switch to Select/Move tool
     if (committedId) {
-      selectedIdRef.current = committedId;
+      setSelection([committedId]);
       toolRef.current = 'select';
       setTool('select');
     }
@@ -1402,13 +1818,14 @@ export const BrushModal: React.FC<Props> = ({
       renderOverlay();
       renderMinimap();
     });
-  }, [pushUndo, renderCanvas, renderOverlay, renderMinimap]);
+  }, [pushUndo, renderCanvas, renderOverlay, renderMinimap, setSelection]);
 
-  const syncBoundArrows = useCallback((movedId: string) => {
+  const syncBoundArrows = useCallback((movedId: string, skipIds?: Set<string>) => {
     const target = elementsRef.current.find((e) => e.id === movedId);
     if (!target) return;
     for (const el of elementsRef.current) {
       if (el.type !== 'arrow' && el.type !== 'line') continue;
+      if (skipIds?.has(el.id)) continue;
       if (el.startBinding?.elementId === movedId) {
         const pt = resolveBoundPoint(target, el.startBinding);
         if (pt) el.start = pt;
@@ -1450,42 +1867,138 @@ export const BrushModal: React.FC<Props> = ({
     (nextStyle: BrushStrokeStyle) => {
       setStrokeStyle(nextStyle);
       strokeStyleRef.current = nextStyle;
-      const selId = selectedIdRef.current;
-      if (!selId) return;
-      const target = elementsRef.current.find((el) => el.id === selId);
-      if (
-        target &&
-        (target.type === 'arrow' ||
-          target.type === 'line' ||
-          target.type === 'rectangle' ||
-          target.type === 'ellipse') &&
-        target.strokeStyle !== nextStyle
-      ) {
-        pushUndo();
-        target.strokeStyle = nextStyle;
-        renderCanvas(true);
-        renderOverlay();
-      }
+      const ids = selectedIdsRef.current;
+      if (!ids.size) return;
+      const targets = elementsRef.current.filter(
+        (el) =>
+          ids.has(el.id) &&
+          (el.type === 'arrow' ||
+            el.type === 'line' ||
+            el.type === 'rectangle' ||
+            el.type === 'ellipse') &&
+          el.strokeStyle !== nextStyle
+      );
+      if (!targets.length) return;
+      pushUndo();
+      for (const target of targets) target.strokeStyle = nextStyle;
+      renderCanvas(true);
+      renderOverlay();
     },
     [pushUndo, renderCanvas, renderOverlay]
   );
 
-  const eraseAt = (pt: BrushPoint) => {
-    const tol = Math.max(4, Math.round(14 / Math.max(1, viewScaleRef.current)));
-    for (let i = elementsRef.current.length - 1; i >= 0; i--) {
-      if (hitTest(elementsRef.current[i], pt, tol)) {
-        if (!dragStateRef.current.undoPushed) {
-          pushUndo();
-          dragStateRef.current.undoPushed = true;
-        }
-        const [removed] = elementsRef.current.splice(i, 1);
-        detachBindingsTo(removed.id);
-        if (removed.id === selectedIdRef.current) selectedIdRef.current = null;
-        if (removed.id === hoveredIdRef.current) hoveredIdRef.current = null;
-        break;
+  const hitTestImageHandle = useCallback(
+    (
+      el: BrushElement,
+      clientX: number,
+      clientY: number,
+      isCropping: boolean
+    ): 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'w' | 'e' | null => {
+      if (el.type !== 'image' || !el.rect) return null;
+      const { left, top, scaleX, scaleY, originX, originY } = getStageTransform();
+      const sx = clientX - left;
+      const sy = clientY - top;
+      const r = el.rect;
+      const x1 = originX + r.x * scaleX;
+      const y1 = originY + r.y * scaleY;
+      const x2 = originX + (r.x + r.w) * scaleX;
+      const y2 = originY + (r.y + r.h) * scaleY;
+      const mx = (x1 + x2) / 2;
+      const my = (y1 + y2) / 2;
+      const t = 12;
+      if (Math.hypot(sx - x1, sy - y1) <= t) return 'nw';
+      if (Math.hypot(sx - x2, sy - y1) <= t) return 'ne';
+      if (Math.hypot(sx - x1, sy - y2) <= t) return 'sw';
+      if (Math.hypot(sx - x2, sy - y2) <= t) return 'se';
+      if (isCropping) {
+        if (Math.hypot(sx - mx, sy - y1) <= t) return 'n';
+        if (Math.hypot(sx - mx, sy - y2) <= t) return 's';
+        if (Math.hypot(sx - x1, sy - my) <= t) return 'w';
+        if (Math.hypot(sx - x2, sy - my) <= t) return 'e';
       }
-    }
-  };
+      return null;
+    },
+    [getStageTransform]
+  );
+
+  const insertImageFile = useCallback(
+    async (file: File) => {
+      if (!file || !file.type.startsWith('image/')) return;
+      try {
+        const uploaded = await api.uploadImageFile(file, drawingId || request.noteId || '');
+        const img = await ensureCanvasImageLoaded(uploaded.file_name);
+        const nw = img?.naturalWidth || 800;
+        const nh = img?.naturalHeight || 600;
+        const { sw, sh, scaleX, scaleY, originX, originY } = getStageTransform();
+        const maxWorldW = (sw * 0.56) / Math.max(0.1, scaleX);
+        const maxWorldH = (sh * 0.56) / Math.max(0.1, scaleY);
+        const fit = Math.min(maxWorldW / nw, maxWorldH / nh, 1);
+        const w = Math.max(48, Math.round(nw * fit));
+        const h = Math.max(48, Math.round(nh * fit));
+        const centerWorldX = (sw / 2 - originX) / Math.max(0.1, scaleX);
+        const centerWorldY = (sh / 2 - originY) / Math.max(0.1, scaleY);
+        const offsetCount = elementsRef.current.filter((e) => e.type === 'image').length % 5;
+        const newId = uid();
+        pushUndo();
+        elementsRef.current.push({
+          id: newId,
+          type: 'image',
+          color: '#3b82f6',
+          width: 2,
+          rect: {
+            x: Math.round(centerWorldX - w / 2 + offsetCount * 16),
+            y: Math.round(centerWorldY - h / 2 + offsetCount * 16),
+            w,
+            h,
+          },
+          imageFileName: uploaded.file_name,
+          naturalWidth: nw,
+          naturalHeight: nh,
+          crop: { x: 0, y: 0, w: 1, h: 1 },
+          createdAt: nowSec(),
+        });
+        setSelection([newId]);
+        setCroppingId(null);
+        croppingIdRef.current = null;
+        toolRef.current = 'select';
+        setTool('select');
+        setElementCount(elementsRef.current.length);
+        renderCanvas(true);
+        renderOverlay();
+        renderMinimap();
+        onToastRef.current('已粘贴图片（双击可裁剪）');
+      } catch (err: any) {
+        onToastRef.current(`粘贴图片失败：${err?.message || '未知错误'}`);
+      }
+    },
+    [drawingId, request.noteId, getStageTransform, pushUndo, renderCanvas, renderOverlay, renderMinimap]
+  );
+
+  // Support Ctrl+V / ⌘V pasting screenshots directly into the MacBrush canvas!
+  useEffect(() => {
+    if (!isActive) return;
+    const onPaste = (e: ClipboardEvent) => {
+      if (document.querySelector('.modal-backdrop, .lightbox-overlay')) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return;
+      }
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (const item of Array.from(items)) {
+        if (item.type.startsWith('image/')) {
+          const f = item.getAsFile();
+          if (f) {
+            e.preventDefault();
+            void insertImageFile(f);
+            return;
+          }
+        }
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [isActive, insertImageFile]);
 
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement)?.closest?.('.brush-inline-input')) return;
@@ -1521,6 +2034,15 @@ export const BrushModal: React.FC<Props> = ({
         renderOverlay();
       });
       return;
+    }
+
+    const stageEl = stageRef.current;
+    if (stageEl) {
+      const sr = stageEl.getBoundingClientRect();
+      cursorStageRef.current = { x: e.clientX - sr.left, y: e.clientY - sr.top };
+      if (toolRef.current === 'eraser') {
+        renderOverlay();
+      }
     }
 
     // Track hover element on overlay so user knows wheel will resize THAT arrow/text/shape!
@@ -1658,8 +2180,8 @@ export const BrushModal: React.FC<Props> = ({
       openInlineTextEditor(pt, col, isRainbow, textFontSizeRef.current, '', null);
       return;
     } else if (t === 'select') {
-      // First check if clicking one of the 3 control handles on the currently selected arrow/line
-      if (selectedIdRef.current) {
+      // First check if clicking one of the 3 arrow handles OR 4/8 image resize/crop handles (single selection)
+      if (selectedIdsRef.current.size === 1 && selectedIdRef.current) {
         const curSel = elementsRef.current.find((el) => el.id === selectedIdRef.current);
         if (curSel) {
           const hitH = hitTestArrowHandle(curSel, e.clientX, e.clientY);
@@ -1670,22 +2192,120 @@ export const BrushModal: React.FC<Props> = ({
             renderOverlay();
             return;
           }
+          if (curSel.type === 'image' && curSel.rect) {
+            const isCropping = croppingIdRef.current === curSel.id;
+            const imgH = hitTestImageHandle(curSel, e.clientX, e.clientY, isCropping);
+            if (imgH) {
+              const sc = curSel.crop || { x: 0, y: 0, w: 1, h: 1 };
+              const fullW = curSel.rect.w / Math.max(0.01, sc.w);
+              const fullH = curSel.rect.h / Math.max(0.01, sc.h);
+              const fullRect = {
+                x: curSel.rect.x - sc.x * fullW,
+                y: curSel.rect.y - sc.y * fullH,
+                w: fullW,
+                h: fullH,
+              };
+              imageHandleDragRef.current = {
+                elementId: curSel.id,
+                mode: isCropping ? 'crop' : 'resize',
+                handle: imgH,
+                startRect: { ...curSel.rect },
+                startCrop: { ...sc },
+                fullRect,
+              };
+              renderCanvas(true);
+              renderOverlay();
+              return;
+            }
+          }
         }
       }
+
       const idx = findHitElementIndex(pt, false);
       const picked = idx >= 0 ? elementsRef.current[idx] : null;
-      selectedIdRef.current = picked ? picked.id : null;
-      if (
-        picked &&
-        (picked.type === 'arrow' ||
-          picked.type === 'line' ||
-          picked.type === 'rectangle' ||
-          picked.type === 'ellipse')
-      ) {
-        setStrokeStyle(picked.strokeStyle || 'solid');
+      const isDupKey = e.metaKey || e.ctrlKey;
+      const grpBox =
+        selectedIdsRef.current.size > 1 ? getGroupBounds(selectedIdsRef.current) : null;
+      const insideGroupBox = Boolean(
+        grpBox &&
+          pt.x >= grpBox.x - 6 &&
+          pt.x <= grpBox.x + grpBox.w + 6 &&
+          pt.y >= grpBox.y - 6 &&
+          pt.y <= grpBox.y + grpBox.h + 6
+      );
+
+      if (e.shiftKey && picked && !isDupKey) {
+        const next = new Set(selectedIdsRef.current);
+        if (next.has(picked.id)) next.delete(picked.id);
+        else next.add(picked.id);
+        setSelection(next);
+        if (croppingIdRef.current) {
+          setCroppingId(null);
+          croppingIdRef.current = null;
+        }
+      } else if (picked || insideGroupBox) {
+        const movingIds =
+          picked && selectedIdsRef.current.has(picked.id)
+            ? new Set(selectedIdsRef.current)
+            : insideGroupBox && !picked
+              ? new Set(selectedIdsRef.current)
+              : picked
+                ? new Set([picked.id])
+                : new Set<string>();
+
+        if (isDupKey && movingIds.size > 0) {
+          // ⌘+Drag quick duplicate: clone element(s) with fresh IDs & drag the clones immediately!
+          const clones = cloneElementsWithBindings(movingIds);
+          if (clones.length) {
+            pushUndo();
+            elementsRef.current.push(...clones);
+            setElementCount(elementsRef.current.length);
+            setSelection(clones.map((c) => c.id));
+            dragStateRef.current.undoPushed = true;
+            if (croppingIdRef.current) {
+              setCroppingId(null);
+              croppingIdRef.current = null;
+            }
+          }
+        } else {
+          setSelection(movingIds);
+          if (croppingIdRef.current && (!picked || croppingIdRef.current !== picked.id || movingIds.size !== 1)) {
+            setCroppingId(null);
+            croppingIdRef.current = null;
+          }
+        }
+
+        if (
+          selectedIdsRef.current.size === 1 &&
+          picked &&
+          (picked.type === 'arrow' ||
+            picked.type === 'line' ||
+            picked.type === 'rectangle' ||
+            picked.type === 'ellipse')
+        ) {
+          setStrokeStyle(picked.strokeStyle || 'solid');
+        }
+      } else {
+        // Empty canvas drag in Select mode starts a freehand lasso selection loop!
+        const baseIds = e.shiftKey ? Array.from(selectedIdsRef.current) : [];
+        if (!e.shiftKey) setSelection([]);
+        if (croppingIdRef.current) {
+          setCroppingId(null);
+          croppingIdRef.current = null;
+        }
+        lassoRef.current = { points: [pt], baseIds };
       }
     } else if (t === 'eraser') {
-      eraseAt(pt);
+      const { scaleX, scaleY } = getStageTransform();
+      const effScale = Math.max(0.15, Math.min(16, Math.min(scaleX, scaleY)));
+      activeElRef.current = {
+        id: uid(),
+        type: 'eraser',
+        color: '#000000',
+        width: clampEraserSize(eraserSizeRef.current) / effScale,
+        points: [pt],
+        createdAt: pt.t,
+      };
     }
     renderCanvas(true);
     renderOverlay();
@@ -1709,6 +2329,22 @@ export const BrushModal: React.FC<Props> = ({
           return;
         }
       }
+    }
+    // Double-clicking a pasted image toggles non-destructive 8-handle crop mode!
+    const imgIdx = findHitElementIndex(pt, false);
+    if (imgIdx >= 0 && elementsRef.current[imgIdx].type === 'image') {
+      const targetImg = elementsRef.current[imgIdx];
+      e.stopPropagation();
+      selectedIdRef.current = targetImg.id;
+      setSelectedImageId(targetImg.id);
+      toolRef.current = 'select';
+      setTool('select');
+      const nextCrop = croppingIdRef.current === targetImg.id ? null : targetImg.id;
+      croppingIdRef.current = nextCrop;
+      setCroppingId(nextCrop);
+      renderCanvas(true);
+      renderOverlay();
+      return;
     }
     const hitIdx = findHitElementIndex(pt, true);
     if (hitIdx >= 0) {
@@ -1736,6 +2372,63 @@ export const BrushModal: React.FC<Props> = ({
     const start = dragStateRef.current.start!;
     const last = dragStateRef.current.last!;
     const active = activeElRef.current;
+
+    if (imageHandleDragRef.current) {
+      const drag = imageHandleDragRef.current;
+      const target = elementsRef.current.find((el) => el.id === drag.elementId);
+      if (target && target.rect) {
+        if (!dragStateRef.current.undoPushed) {
+          pushUndo();
+          dragStateRef.current.undoPushed = true;
+        }
+        const h = drag.handle;
+        if (drag.mode === 'crop') {
+          const { fullRect, startRect } = drag;
+          const minWorld = 24;
+          let x1 = startRect.x;
+          let y1 = startRect.y;
+          let x2 = startRect.x + startRect.w;
+          let y2 = startRect.y + startRect.h;
+          if (h.includes('w')) x1 = Math.max(fullRect.x, Math.min(x2 - minWorld, pt.x));
+          if (h.includes('e')) x2 = Math.min(fullRect.x + fullRect.w, Math.max(x1 + minWorld, pt.x));
+          if (h.includes('n')) y1 = Math.max(fullRect.y, Math.min(y2 - minWorld, pt.y));
+          if (h.includes('s')) y2 = Math.min(fullRect.y + fullRect.h, Math.max(y1 + minWorld, pt.y));
+          target.rect = { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+          target.crop = {
+            x: (x1 - fullRect.x) / fullRect.w,
+            y: (y1 - fullRect.y) / fullRect.h,
+            w: (x2 - x1) / fullRect.w,
+            h: (y2 - y1) / fullRect.h,
+          };
+          syncBoundArrows(target.id);
+        } else {
+          // Proportional 4-corner resize anchored on opposite corner
+          const sr = drag.startRect;
+          const aspect = sr.w / Math.max(1, sr.h);
+          const anchorX = h.includes('w') ? sr.x + sr.w : sr.x;
+          const anchorY = h.includes('n') ? sr.y + sr.h : sr.y;
+          const rawW = Math.max(40, Math.abs(pt.x - anchorX));
+          const rawH = Math.max(40, Math.abs(pt.y - anchorY));
+          let nextW = rawW;
+          let nextH = rawW / aspect;
+          if (rawH * aspect > rawW) {
+            nextH = rawH;
+            nextW = rawH * aspect;
+          }
+          target.rect = {
+            x: h.includes('w') ? anchorX - nextW : anchorX,
+            y: h.includes('n') ? anchorY - nextH : anchorY,
+            w: nextW,
+            h: nextH,
+          };
+          syncBoundArrows(target.id);
+        }
+      }
+      dragStateRef.current.last = pt;
+      renderCanvas(true);
+      renderOverlay();
+      return;
+    }
 
     if (handleDragRef.current) {
       const { elementId, handle } = handleDragRef.current;
@@ -1783,6 +2476,14 @@ export const BrushModal: React.FC<Props> = ({
     if (active) {
       if (t === 'pen' || t === 'highlighter') {
         active.points!.push(pt);
+      } else if (t === 'eraser') {
+        const sr = stageRef.current?.getBoundingClientRect();
+        if (sr) cursorStageRef.current = { x: e.clientX - sr.left, y: e.clientY - sr.top };
+        const pts = active.points!;
+        const prev = pts[pts.length - 1];
+        if (!prev || Math.hypot(pt.x - prev.x, pt.y - prev.y) >= Math.max(0.6, active.width * 0.08)) {
+          pts.push(pt);
+        }
       } else if (t === 'arrow' || t === 'line') {
         const snap = !e.metaKey
           ? findNearestBindable(elementsRef.current, pt, null, e.altKey)
@@ -1796,23 +2497,49 @@ export const BrushModal: React.FC<Props> = ({
       } else if (t === 'mosaic') {
         active.rect = makeRect(start, pt, false);
       }
-    } else if (t === 'select' && selectedIdRef.current) {
-      const target = elementsRef.current.find((el) => el.id === selectedIdRef.current);
-      if (target) {
+    } else if (t === 'select' && lassoRef.current) {
+      const lasso = lassoRef.current;
+      const prev = lasso.points[lasso.points.length - 1];
+      const { scaleX, scaleY } = getStageTransform();
+      const minWorldStep = 3 / Math.max(0.15, Math.min(scaleX, scaleY));
+      if (!prev || Math.hypot(pt.x - prev.x, pt.y - prev.y) >= minWorldStep) {
+        lasso.points.push(pt);
+      }
+      const hitIds = new Set<string>(lasso.baseIds);
+      if (lasso.points.length >= 3) {
+        for (const el of elementsRef.current) {
+          if (elementInsideLasso(el, lasso.points)) {
+            hitIds.add(el.id);
+          }
+        }
+      }
+      setSelection(hitIds);
+    } else if (t === 'select' && selectedIdsRef.current.size > 0) {
+      const dx = pt.x - last.x;
+      const dy = pt.y - last.y;
+      if (Math.abs(dx) > 0 || Math.abs(dy) > 0) {
+        const ids = selectedIdsRef.current;
         if (!dragStateRef.current.undoPushed) {
           pushUndo();
           dragStateRef.current.undoPushed = true;
         }
-        // Moving an arrow manually detaches its bindings so it stays where dropped
-        if (target.type === 'arrow' || target.type === 'line') {
-          target.startBinding = undefined;
-          target.endBinding = undefined;
+        for (const el of elementsRef.current) {
+          if (!ids.has(el.id)) continue;
+          // Detach only bindings pointing OUTSIDE the moved group; preserve internal bindings
+          if (el.type === 'arrow' || el.type === 'line') {
+            if (el.startBinding && !ids.has(el.startBinding.elementId)) {
+              el.startBinding = undefined;
+            }
+            if (el.endBinding && !ids.has(el.endBinding.elementId)) {
+              el.endBinding = undefined;
+            }
+          }
+          translateEl(el, dx, dy);
         }
-        translateEl(target, pt.x - last.x, pt.y - last.y);
-        syncBoundArrows(target.id);
+        for (const movedId of ids) {
+          syncBoundArrows(movedId, ids);
+        }
       }
-    } else if (t === 'eraser') {
-      eraseAt(pt);
     }
     dragStateRef.current.last = pt;
     renderCanvas(true);
@@ -1823,7 +2550,9 @@ export const BrushModal: React.FC<Props> = ({
     if (!dragStateRef.current.isDown) return;
     dragStateRef.current.isDown = false;
     handleDragRef.current = null;
+    imageHandleDragRef.current = null;
     bindPreviewRef.current = null;
+    lassoRef.current = null;
     setShowBindHint(false);
     const active = activeElRef.current;
     if (active) {
@@ -1836,10 +2565,10 @@ export const BrushModal: React.FC<Props> = ({
       if (keep) {
         pushUndo();
         elementsRef.current.push(active);
-        setElementCount(elementsRef.current.length);
+        setElementCount(elementsRef.current.filter((x) => x.type !== 'eraser').length);
         // Immediately hover the just-drawn element so plain scroll wheel resizes it right away!
         const pt = clientToCanvasPoint(e.clientX, e.clientY);
-        if (pt && active.type !== 'mosaic') {
+        if (pt && active.type !== 'mosaic' && active.type !== 'eraser') {
           hoveredIdRef.current = active.id;
         }
       }
@@ -1861,7 +2590,8 @@ export const BrushModal: React.FC<Props> = ({
     if (!undoRef.current.length) return;
     redoRef.current.push(JSON.parse(JSON.stringify(elementsRef.current)));
     elementsRef.current = undoRef.current.pop()!;
-    selectedIdRef.current = null;
+    setSelection([]);
+    lassoRef.current = null;
     hoveredIdRef.current = null;
     lastResizeRef.current = { id: null, at: 0 };
     setElementCount(elementsRef.current.length);
@@ -1870,13 +2600,14 @@ export const BrushModal: React.FC<Props> = ({
     renderCanvas(true);
     renderOverlay();
     renderMinimap();
-  }, [renderCanvas, renderMinimap, renderOverlay, syncHistory]);
+  }, [renderCanvas, renderMinimap, renderOverlay, setSelection, syncHistory]);
 
   const doRedo = useCallback(() => {
     if (!redoRef.current.length) return;
     undoRef.current.push(JSON.parse(JSON.stringify(elementsRef.current)));
     elementsRef.current = redoRef.current.pop()!;
-    selectedIdRef.current = null;
+    setSelection([]);
+    lassoRef.current = null;
     hoveredIdRef.current = null;
     lastResizeRef.current = { id: null, at: 0 };
     setElementCount(elementsRef.current.length);
@@ -1885,26 +2616,36 @@ export const BrushModal: React.FC<Props> = ({
     renderCanvas(true);
     renderOverlay();
     renderMinimap();
-  }, [renderCanvas, renderMinimap, renderOverlay, syncHistory]);
+  }, [renderCanvas, renderMinimap, renderOverlay, setSelection, syncHistory]);
 
   const doClear = useCallback(() => {
     if (!elementsRef.current.length) return;
     pushUndo();
     elementsRef.current = [];
     setElementCount(0);
-    selectedIdRef.current = null;
+    setSelection([]);
+    lassoRef.current = null;
     hoveredIdRef.current = null;
     nextStepRef.current = 1;
     renderCanvas(true);
     renderOverlay();
     renderMinimap();
     onToast(`已清空画布（按 ${modCombo('Z')} 可撤销）`);
-  }, [pushUndo, renderCanvas, renderMinimap, renderOverlay, onToast]);
+  }, [pushUndo, renderCanvas, renderMinimap, renderOverlay, onToast, setSelection]);
 
   const handleSave = async (replaceExisting: boolean) => {
     if (inlineInputRef.current.visible) commitInlineText();
+    if (croppingIdRef.current) {
+      croppingIdRef.current = null;
+      setCroppingId(null);
+    }
     setSaving(true);
     try {
+      await Promise.all(
+        elementsRef.current
+          .filter((el) => el.type === 'image' && el.imageFileName)
+          .map((el) => ensureCanvasImageLoaded(el.imageFileName!))
+      );
       const exportCanvas = renderExportCanvas();
       const dataUrl = exportCanvas.toDataURL('image/png');
       if (!dataUrl || !dataUrl.startsWith('data:image/png;base64,') || dataUrl.length < 100) {
@@ -1938,7 +2679,12 @@ export const BrushModal: React.FC<Props> = ({
     }
   };
 
-  const handleExportLocalPng = () => {
+  const handleExportLocalPng = async () => {
+    await Promise.all(
+      elementsRef.current
+        .filter((el) => el.type === 'image' && el.imageFileName)
+        .map((el) => ensureCanvasImageLoaded(el.imageFileName!))
+    );
     const exportCanvas = renderExportCanvas();
     const url = exportCanvas.toDataURL('image/png');
     if (!url || !url.startsWith('data:image/png;base64,') || url.length < 100) {
@@ -1977,23 +2723,40 @@ export const BrushModal: React.FC<Props> = ({
         else doUndo();
         return;
       }
+      if (e.key === 'Enter' && croppingIdRef.current) {
+        e.preventDefault();
+        croppingIdRef.current = null;
+        setCroppingId(null);
+        renderCanvas(true);
+        renderOverlay();
+        return;
+      }
       if (e.key === 'Escape') {
+        if (croppingIdRef.current) {
+          croppingIdRef.current = null;
+          setCroppingId(null);
+          renderCanvas(true);
+          renderOverlay();
+          return;
+        }
         if (brushColorOpen) setBrushColorOpen(false);
         else if (showHud) setShowHud(false);
-        else if (selectedIdRef.current) {
-          selectedIdRef.current = null;
+        else if (selectedIdsRef.current.size > 0) {
+          setSelection([]);
+          lassoRef.current = null;
           renderCanvas(true);
+          renderOverlay();
         }
         return;
       }
       if (e.key === 'Backspace' || e.key === 'Delete') {
-        if (selectedIdRef.current) {
+        if (selectedIdsRef.current.size > 0) {
           e.preventDefault();
-          const delId = selectedIdRef.current;
+          const delIds = new Set(selectedIdsRef.current);
           pushUndo();
-          elementsRef.current = elementsRef.current.filter((el) => el.id !== delId);
-          detachBindingsTo(delId);
-          selectedIdRef.current = null;
+          elementsRef.current = elementsRef.current.filter((el) => !delIds.has(el.id));
+          for (const id of delIds) detachBindingsTo(id);
+          setSelection([]);
           setElementCount(elementsRef.current.length);
           renderCanvas(true);
           renderOverlay();
@@ -2084,6 +2847,7 @@ export const BrushModal: React.FC<Props> = ({
     stepSize,
     markDirty,
     applyColorToActive,
+    setSelection,
   ]);
 
   useEffect(() => {
@@ -2134,12 +2898,12 @@ export const BrushModal: React.FC<Props> = ({
     )
   );
   const inlineWidthPx = Math.max(
-    Math.round(inlineDisplayFs * 2.2),
-    Math.round(inlineMaxUnits * inlineDisplayFs * 0.56 + 24)
+    Math.round(inlineDisplayFs * 2.4),
+    Math.round(inlineMaxUnits * inlineDisplayFs * 0.56 + 26)
   );
   const inlineHeightPx = Math.max(
-    Math.round(inlineDisplayFs * 1.38 + 10),
-    Math.round(inlineLines.length * inlineDisplayFs * 1.34 + 10)
+    Math.round(inlineDisplayFs * 1.24 + 12),
+    Math.round(inlineLines.length * inlineDisplayFs * 1.24 + 12)
   );
 
   return (
@@ -2280,12 +3044,26 @@ export const BrushModal: React.FC<Props> = ({
         ref={stageRef}
         className={`brush-stage${spacePanning || tool === 'pan' ? ' is-hand' : ''}${isPanning ? ' is-panning' : ''}`}
         onContextMenu={(e) => e.preventDefault()}
+        onDragOver={(e) => {
+          if (e.dataTransfer?.types?.includes('Files')) e.preventDefault();
+        }}
+        onDrop={(e) => {
+          const files = Array.from(e.dataTransfer?.files || []).filter((f) =>
+            f.type.startsWith('image/')
+          );
+          if (files.length) {
+            e.preventDefault();
+            e.stopPropagation();
+            void insertImageFile(files[0]);
+          }
+        }}
         onPointerDown={handleStagePointerDown}
         onPointerMove={handleStagePointerMove}
         onPointerUp={handleStagePointerUp}
         onPointerCancel={handleStagePointerUp}
         onPointerLeave={() => {
-          if (hoveredIdRef.current) {
+          cursorStageRef.current = null;
+          if (hoveredIdRef.current || toolRef.current === 'eraser') {
             hoveredIdRef.current = null;
             renderOverlay();
           }
@@ -2343,11 +3121,15 @@ export const BrushModal: React.FC<Props> = ({
                     background: inlineNeedsDark ? 'rgba(26,26,33,0.9)' : 'rgba(255,255,255,0.94)',
                     fontFamily: TEXT_FONT_FAMILY,
                     fontSize: `${inlineDisplayFs}px`,
-                    lineHeight: 1.34,
+                    lineHeight: 1.24,
                   }}
                   onChange={(e) => setInlineInput((cur) => ({ ...cur, value: e.target.value }))}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey) {
+                    if (e.nativeEvent.isComposing) {
+                      e.stopPropagation();
+                      return;
+                    }
+                    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
                       e.preventDefault();
                       commitInlineText();
                     } else if (e.key === 'Escape') {
@@ -2370,6 +3152,68 @@ export const BrushModal: React.FC<Props> = ({
             按住 <kbd>⌘</kbd> 停用绑定 · 按住 <kbd>⌥</kbd> 吸附固定边中点 · 选中后可拖三点拉弧线
           </div>
         )}
+
+        {selectedImageId && (() => {
+          const selImg = elementsRef.current.find((el) => el.id === selectedImageId && el.type === 'image');
+          if (!selImg || !selImg.rect) return null;
+          const isCropping = croppingId === selImg.id;
+          const crop = selImg.crop || { x: 0, y: 0, w: 1, h: 1 };
+          const hasCrop = crop.x > 0.005 || crop.y > 0.005 || crop.w < 0.995 || crop.h < 0.995;
+          const t = getStageTransform();
+          const cx = t.originX + (selImg.rect.x + selImg.rect.w / 2) * t.scaleX;
+          const topY = Math.max(10, t.originY + selImg.rect.y * t.scaleY - 38);
+          return (
+            <div
+              className="brush-img-float-bar"
+              data-role="brush-img-float-bar"
+              style={{ left: `${cx}px`, top: `${topY}px` }}
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                className={`brush-float-btn${isCropping ? ' is-active' : ''}`}
+                data-role="brush-crop-toggle-btn"
+                onClick={() => {
+                  const next = isCropping ? null : selImg.id;
+                  croppingIdRef.current = next;
+                  setCroppingId(next);
+                  renderCanvas(true);
+                  renderOverlay();
+                }}
+              >
+                <Crop size={12} />
+                <span>{isCropping ? '完成裁剪' : '裁剪'}</span>
+              </button>
+              {hasCrop && (
+                <button
+                  type="button"
+                  className="brush-float-btn"
+                  data-role="brush-crop-reset-btn"
+                  onClick={() => {
+                    pushUndo();
+                    const c = selImg.crop || { x: 0, y: 0, w: 1, h: 1 };
+                    const fw = selImg.rect!.w / Math.max(0.01, c.w);
+                    const fh = selImg.rect!.h / Math.max(0.01, c.h);
+                    selImg.rect = {
+                      x: selImg.rect!.x - c.x * fw,
+                      y: selImg.rect!.y - c.y * fh,
+                      w: fw,
+                      h: fh,
+                    };
+                    selImg.crop = { x: 0, y: 0, w: 1, h: 1 };
+                    syncBoundArrows(selImg.id);
+                    renderCanvas(true);
+                    renderOverlay();
+                    renderMinimap();
+                  }}
+                >
+                  <RotateCcw size={12} />
+                  <span>重置</span>
+                </button>
+              )}
+            </div>
+          );
+        })()}
 
         {/* MacBrush Signature Bottom-Right Minimap & Zoom Locator */}
         {showMinimap && (
@@ -2656,7 +3500,11 @@ export const BrushModal: React.FC<Props> = ({
               <div><kbd>R / C</kbd> 圆角矩形 / 圆形</div>
               <div><kbd>T / N</kbd> 胶囊文字（双击可改）/ 序号徽章</div>
               <div><kbd>M</kbd> 隐私马赛克</div>
-              <div><kbd>V / E</kbd> 选择移动 / 橡皮擦</div>
+              <div><kbd>V / E</kbd> 选择移动 / 局部橡皮擦（[ / ] 调大小）</div>
+              <div><kbd>V 空白处拖拽</kbd> 自由套索圈选多个对象整体移动/删改</div>
+              <div><kbd>{modCombo('拖拽')}</kbd> 快速复制选中对象或文本框</div>
+              <div><kbd>Shift+点击</kbd> 增减多选对象</div>
+              <div><kbd>文字 Enter / {modCombo('Enter')}</kbd> 换行 / 确认完成</div>
               <div><kbd>1 – 9</kbd> 8 预设色 + 彩虹渐变</div>
               <div><kbd>[ / ]</kbd> 减小 / 增大线宽或字号</div>
               <div><kbd>Shift</kbd> 15°吸附 / 正圆正方</div>

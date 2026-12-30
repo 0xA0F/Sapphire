@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { FileCode2, FilePlus2, PenTool } from 'lucide-react';
+import { FileCode2, FilePlus2, PenTool, FileText, X, ExternalLink } from 'lucide-react';
 import type {
   AppSettings,
   BrushModalRequest,
@@ -28,6 +28,7 @@ import {
   markdownToTipTapHtml,
   stripLeadingDuplicateH1,
 } from './services/markdown';
+import { importExcalidrawToNote, isExcalidrawFile } from './services/excalidrawImport';
 import { Sidebar, type SidebarTab } from './components/Sidebar';
 import { TabBar } from './components/TabBar';
 import { NoteEditor } from './components/NoteEditor';
@@ -83,10 +84,26 @@ export const App: React.FC = () => {
   const [noteCache, setNoteCache] = useState<Map<string, Note>>(new Map());
   const [tabs, setTabs] = useState<TabItem[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
+  const [splitTabId, setSplitTabId] = useState<string | null>(null);
+  const [dockPreview, setDockPreview] = useState<{ active: boolean; title?: string } | null>(null);
+  const [focusedPane, setFocusedPane] = useState<'left' | 'right'>('left');
+  const [splitRatio, setSplitRatio] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('sapphire_split_ratio'));
+      if (Number.isFinite(saved) && saved >= 0.25 && saved <= 0.75) return saved;
+    } catch {
+      // ignore
+    }
+    return 0.5;
+  });
   const tabsRef = useRef<TabItem[]>(tabs);
   tabsRef.current = tabs;
   const activeTabIdRef = useRef<string | null>(activeTabId);
   activeTabIdRef.current = activeTabId;
+  const splitTabIdRef = useRef<string | null>(splitTabId);
+  splitTabIdRef.current = splitTabId;
+  const focusedPaneRef = useRef<'left' | 'right'>(focusedPane);
+  focusedPaneRef.current = focusedPane;
   const closeTabRef = useRef<(tabId: string, force?: boolean) => void>(() => {});
   const [searchQuery, setSearchQuery] = useState('');
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>('files');
@@ -258,7 +275,14 @@ export const App: React.FC = () => {
         }
         return [...prev, { kind: 'note', id: tabId, noteId: full.note_id, title: full.title }];
       });
-      setActiveTabId(tabId);
+      if (splitTabIdRef.current && focusedPaneRef.current === 'right' && tabId !== activeTabIdRef.current) {
+        setSplitTabId(tabId);
+      } else if (tabId === splitTabIdRef.current) {
+        setFocusedPane('right');
+      } else {
+        setActiveTabId(tabId);
+        setFocusedPane('left');
+      }
       setMobilePane('editor');
       setDrawerOpen(false);
       window.location.hash = `#/notes/${encodeURIComponent(full.note_id)}`;
@@ -413,7 +437,39 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('hashchange', onHash);
   }, [activeTabId, openNoteTab]);
 
-  // Drag & drop external .md files anywhere on window
+  const handleImportExcalidraw = useCallback(
+    async (fileName: string, content: string, folderId = '', baseDir = '') => {
+      try {
+        showToast('正在转换 Excalidraw 矢量元素…');
+        const res = await importExcalidrawToNote({ fileName, content, folderId, baseDir });
+        if (sidebarTabRef.current === 'trash') {
+          setSidebarTab('files');
+          await fetchTree('files', '');
+        } else {
+          await fetchTree();
+        }
+        await openNoteTab(res.noteId);
+        const skipNote = res.skippedCount > 0 ? `，略过 ${res.skippedCount} 项不支持元素` : '';
+        showToast(`已导入「${res.title}」（${res.elementCount} 个可编辑矢量元素${skipNote}，双击画板即可编辑）`);
+      } catch (err: any) {
+        showToast(`导入 Excalidraw 失败：${err?.message || '未知错误'}`);
+      }
+    },
+    [fetchTree, openNoteTab, showToast]
+  );
+
+  const openDocOrExcalidraw = useCallback(
+    (doc: OpenMdResult, folderId = '') => {
+      if (isExcalidrawFile(doc.fileName, doc.content)) {
+        void handleImportExcalidraw(doc.fileName, doc.content, folderId, doc.baseDir);
+        return;
+      }
+      openMdAsTab(doc);
+    },
+    [handleImportExcalidraw, openMdAsTab]
+  );
+
+  // Drag & drop external .md / .excalidraw files anywhere on window
   useEffect(() => {
     const onDragOver = (e: DragEvent) => {
       if (e.dataTransfer?.types.includes('Files')) {
@@ -432,7 +488,7 @@ export const App: React.FC = () => {
     const onDrop = async (e: DragEvent) => {
       setIsDraggingMdOver(false);
       const files = Array.from(e.dataTransfer?.files || []);
-      const mdFiles = files.filter((f) => /\.(md|markdown|mdown|txt)$/i.test(f.name));
+      const mdFiles = files.filter((f) => /\.(md|markdown|mdown|txt|excalidraw)$/i.test(f.name));
       if (!mdFiles.length) return;
       e.preventDefault();
 
@@ -441,14 +497,14 @@ export const App: React.FC = () => {
         if (filePath) {
           try {
             const doc = await api.openMdPath(filePath);
-            openMdAsTab(doc);
+            openDocOrExcalidraw(doc);
           } catch (err: any) {
-            showToast(`读取 .md 失败：${err?.message || '未知错误'}`);
+            showToast(`读取文档失败：${err?.message || '未知错误'}`);
           }
         } else {
           // Browser fallback: read text directly
           const text = await f.text();
-          openMdAsTab({
+          openDocOrExcalidraw({
             filePath: f.name,
             fileName: f.name,
             baseDir: '',
@@ -465,22 +521,22 @@ export const App: React.FC = () => {
       window.removeEventListener('dragleave', onDragLeave);
       window.removeEventListener('drop', onDrop);
     };
-  }, [openMdAsTab, showToast]);
+  }, [openDocOrExcalidraw, showToast]);
 
   const handleOpenMdDialog = async () => {
     if (window.desktopBridge?.openMdDialog) {
       const doc = await window.desktopBridge.openMdDialog();
-      if (doc) openMdAsTab(doc);
+      if (doc) openDocOrExcalidraw(doc);
       return;
     }
     const input = document.createElement('input');
     input.type = 'file';
-    input.accept = '.md,.markdown,.mdown,.txt';
+    input.accept = '.md,.markdown,.mdown,.txt,.excalidraw';
     input.onchange = async () => {
       const f = input.files?.[0];
       if (!f) return;
       const content = await f.text();
-      openMdAsTab({ filePath: f.name, fileName: f.name, baseDir: '', content });
+      openDocOrExcalidraw({ filePath: f.name, fileName: f.name, baseDir: '', content });
     };
     input.click();
   };
@@ -955,6 +1011,11 @@ export const App: React.FC = () => {
     tabsRef.current = nextTabs;
     setTabs(nextTabs);
 
+    if (splitTabIdRef.current === tabId) {
+      setSplitTabId(null);
+      setFocusedPane('left');
+    }
+
     if (activeTabIdRef.current === tabId) {
       const fallback = nextTabs[idx] || nextTabs[idx - 1] || null;
       const nextId = fallback ? fallback.id : null;
@@ -1016,6 +1077,13 @@ export const App: React.FC = () => {
       });
     } else {
       void fetchTree();
+    }
+    try {
+      const bc = new BroadcastChannel('sapphire-sync');
+      bc.postMessage({ type: 'note-saved', noteId: updated.note_id, title: updated.title });
+      bc.close();
+    } catch {
+      // ignore
     }
   }, [fetchTree]);
 
@@ -1186,7 +1254,190 @@ export const App: React.FC = () => {
     window.addEventListener('mouseup', onUp);
   };
 
+  // Cross-window sync (standalone pop-out windows <-> main window)
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return;
+    const bc = new BroadcastChannel('sapphire-sync');
+    bc.onmessage = (e) => {
+      const msg = e.data;
+      if (msg?.type === 'note-saved' && msg.noteId) {
+        void fetchTree();
+      } else if (msg?.type === 'drawing-saved') {
+        void fetchTree();
+      }
+    };
+    return () => bc.close();
+  }, [fetchTree]);
+
+  const handleSplitTab = useCallback(
+    (tabId: string) => {
+      if (tabId === activeTabIdRef.current) {
+        const other = tabsRef.current.find((t) => t.id !== tabId);
+        if (other) {
+          setActiveTabId(other.id);
+          setSplitTabId(tabId);
+          setFocusedPane('right');
+          return;
+        }
+        showToast('再打开一篇笔记即可并排分屏');
+        return;
+      }
+      setSplitTabId(tabId);
+      setFocusedPane('right');
+    },
+    [showToast]
+  );
+
+  const handleToggleSplit = useCallback(async () => {
+    if (splitTabIdRef.current) {
+      setSplitTabId(null);
+      setFocusedPane('left');
+      return;
+    }
+    const other = tabsRef.current.find((t) => t.id !== activeTabIdRef.current);
+    if (other) {
+      setSplitTabId(other.id);
+      setFocusedPane('right');
+      return;
+    }
+    // Only 1 tab open: try opening a second note from the sidebar list
+    const curActive = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+    const otherNote = notesRef.current.find(
+      (n) => !(curActive?.kind === 'note' && curActive.noteId === n.note_id)
+    );
+    if (otherNote) {
+      const tabId = `note:${otherNote.note_id}`;
+      const full = await api.getNote(otherNote.note_id);
+      setNoteCache((prev) => {
+        const next = new Map(prev);
+        next.set(full.note_id, full);
+        return next;
+      });
+      setTabs((prev) =>
+        prev.some((t) => t.id === tabId)
+          ? prev
+          : [...prev, { kind: 'note', id: tabId, noteId: full.note_id, title: full.title }]
+      );
+      setSplitTabId(tabId);
+      setFocusedPane('right');
+      return;
+    }
+    showToast('当前只有 1 篇笔记，先新建一篇即可分屏对照');
+  }, [showToast]);
+
+  // Chrome-style magnetic dock-back events from Electron main process
+  useEffect(() => {
+    const bridge = window.desktopBridge;
+    if (!bridge?.onDockEvent) return;
+    const offPreview = bridge.onDockEvent('tab:dock-preview', (data) => {
+      if (data?.active) {
+        setDockPreview({ active: true, title: data.title || '' });
+      } else {
+        setDockPreview(null);
+      }
+    });
+    const offDock = bridge.onDockEvent('tab:dock-back', (data) => {
+      setDockPreview(null);
+      if (data?.noteId) {
+        void openNoteTab(data.noteId);
+        showToast(`已吸回标签栏：「${data.title || '笔记'}」`);
+      } else if (data?.drawingId) {
+        openBrushTab({
+          targetKind: 'note',
+          mode: 'edit-drawing',
+          drawingId: data.drawingId,
+          title: data.title || '编辑绘图',
+          onSaved: () => {
+            void fetchTree();
+          },
+        });
+        showToast('已将画板吸回标签栏');
+      }
+    });
+    return () => {
+      offPreview();
+      offDock();
+    };
+  }, [fetchTree, openBrushTab, openNoteTab, showToast]);
+
+  const handlePopOutTab = useCallback(
+    (tabId: string, pos?: { x: number; y: number }) => {
+      const target = tabsRef.current.find((t) => t.id === tabId);
+      if (!target) return;
+      if (target.kind === 'note') {
+        // Flush any focused input/editor blur save before detaching so pop-out loads latest text
+        const ae = document.activeElement as HTMLElement | null;
+        if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable)) {
+          ae.blur();
+        }
+        window.setTimeout(() => {
+          if (window.desktopBridge?.openPopOutWindow) {
+            void window.desktopBridge.openPopOutWindow({
+              noteId: target.noteId,
+              title: target.title,
+              x: pos?.x,
+              y: pos?.y,
+            });
+          } else {
+            window.open(`/?popout=1&noteId=${encodeURIComponent(target.noteId)}`, '_blank');
+          }
+          closeTabRef.current(tabId, true);
+          showToast(`已脱离到独立窗口：「${target.title || '未命名笔记'}」`);
+        }, 60);
+      } else if (target.kind === 'brush' && target.request.drawingId) {
+        if (target.dirty) {
+          showToast('请先保存当前画板，再脱离为独立窗口');
+          return;
+        }
+        if (window.desktopBridge?.openPopOutWindow) {
+          void window.desktopBridge.openPopOutWindow({
+            drawingId: target.request.drawingId,
+            title: target.title,
+            x: pos?.x,
+            y: pos?.y,
+          });
+        } else {
+          window.open(`/?popout=1&drawingId=${encodeURIComponent(target.request.drawingId)}`, '_blank');
+        }
+        closeTabRef.current(tabId, true);
+        showToast('已将画板脱离到独立窗口');
+      }
+    },
+    [showToast]
+  );
+
+  const startSplitResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const container = (e.currentTarget.parentElement as HTMLElement | null);
+    const totalW = Math.max(400, container?.getBoundingClientRect().width || window.innerWidth);
+    const startRatio = splitRatio;
+    const onMove = (ev: MouseEvent) => {
+      const next = Math.max(0.25, Math.min(0.75, startRatio + (ev.clientX - startX) / totalW));
+      setSplitRatio(next);
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      setSplitRatio((r) => {
+        try {
+          localStorage.setItem('sapphire_split_ratio', String(r));
+        } catch {
+          // ignore
+        }
+        return r;
+      });
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
   const activeTab = tabs.find((t) => t.id === activeTabId) || null;
+  const splitTab =
+    splitTabId && splitTabId !== activeTabId
+      ? tabs.find((t) => t.id === splitTabId) || null
+      : null;
+  const isSplitActive = Boolean(splitTab && activeTab);
   const activeNote = activeTab?.kind === 'note' ? noteCache.get(activeTab.noteId) || null : null;
 
   const isCompact = windowClass === 'compact';
@@ -1307,13 +1558,24 @@ export const App: React.FC = () => {
           <TabBar
             tabs={tabs}
             activeTabId={activeTabId}
+            splitTabId={splitTab?.id || null}
+            dockPreview={dockPreview}
             sidebarCollapsed={isCompact ? mobilePane !== 'list' : isMedium ? !drawerOpen : settings.sidebarCollapsed}
             themeId={activeThemeId}
             themePolarity={activeTheme.polarity}
             themeName={activeTheme.name}
             zoom={settings.zoom}
             onSelectTab={(id) => {
+              if (splitTabIdRef.current && focusedPaneRef.current === 'right' && id !== activeTabIdRef.current) {
+                setSplitTabId(id);
+                return;
+              }
+              if (id === splitTabIdRef.current) {
+                setFocusedPane('right');
+                return;
+              }
               setActiveTabId(id);
+              setFocusedPane('left');
               const t = tabs.find((x) => x.id === id);
               if (t?.kind === 'note') {
                 window.location.hash = `#/notes/${encodeURIComponent(t.noteId)}`;
@@ -1323,12 +1585,27 @@ export const App: React.FC = () => {
             onNewNote={() => void handleCreateNote('')}
             onNewBrushNote={() => void handleCreateBrushNote('')}
             onToggleSidebar={handleToggleSidebar}
+            onToggleSplit={() => void handleToggleSplit()}
+            onSplitTab={handleSplitTab}
+            onPopOutTab={handlePopOutTab}
+            onReorderTabs={(fromId, toId) => {
+              setTabs((prev) => {
+                const fromIdx = prev.findIndex((t) => t.id === fromId);
+                const toIdx = prev.findIndex((t) => t.id === toId);
+                if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return prev;
+                const next = prev.slice();
+                const [moved] = next.splice(fromIdx, 1);
+                next.splice(toIdx, 0, moved);
+                tabsRef.current = next;
+                return next;
+              });
+            }}
             onSelectTheme={handleSelectTheme}
             onCycleTheme={handleCycleTheme}
             onZoomChange={(z) => updateSettings({ zoom: z })}
           />
 
-        <div className="workspace-body">
+        <div className={`workspace-body${isSplitActive ? ' is-split' : ''}`}>
           {(() => {
             const brushTabs = tabs.filter(
               (t): t is Extract<TabItem, { kind: 'brush' }> => t.kind === 'brush'
@@ -1336,6 +1613,9 @@ export const App: React.FC = () => {
             const docTabIds = new Set<string>();
             if (activeTab && (activeTab.kind === 'note' || activeTab.kind === 'md')) {
               docTabIds.add(activeTab.id);
+            }
+            if (splitTab && (splitTab.kind === 'note' || splitTab.kind === 'md')) {
+              docTabIds.add(splitTab.id);
             }
             for (const bt of brushTabs) {
               if (bt.sourceTabId) docTabIds.add(bt.sourceTabId);
@@ -1345,70 +1625,162 @@ export const App: React.FC = () => {
                 (t.kind === 'note' || t.kind === 'md') && docTabIds.has(t.id)
             );
 
+            const renderDocOrBrush = (t: TabItem, isVis: boolean) => {
+              if (t.kind === 'note') {
+                const nObj = noteCache.get(t.noteId);
+                if (!nObj) return null;
+                return (
+                  <NoteEditor
+                    note={nObj}
+                    isActive={isVis}
+                    autoOpenBrush={pendingBrushNoteId === nObj.note_id}
+                    onAutoOpenBrushConsumed={handleAutoOpenBrushConsumed}
+                    imageSize={settings.imageSize}
+                    lastHighlightColor={settings.lastHighlightColor}
+                    lastTextColor={settings.lastTextColor}
+                    aiConfig={normalizeAiConfig(settings.ai)}
+                    onHighlightColorChange={(c) => updateSettings({ lastHighlightColor: c })}
+                    onTextColorChange={(c) => updateSettings({ lastTextColor: c })}
+                    onImageSizeChange={(sz: ImageSizePreset) => updateSettings({ imageSize: sz })}
+                    onNoteUpdated={handleNoteUpdated}
+                    onDirtyChange={makeDirtyHandler(t.id)}
+                    onToast={showToast}
+                    onOpenAiSettings={() => setSettingsTab('ai')}
+                    onOpenLightbox={handleOpenLightbox}
+                    onOpenBrushModal={openBrushTab}
+                  />
+                );
+              }
+              if (t.kind === 'md') {
+                return (
+                  <MdDocumentView
+                    filePath={t.filePath}
+                    fileName={t.fileName}
+                    baseDir={t.baseDir}
+                    initialMarkdown={t.initialMarkdown}
+                    isActive={isVis}
+                    imageSize={settings.imageSize}
+                    lastHighlightColor={settings.lastHighlightColor}
+                    lastTextColor={settings.lastTextColor}
+                    aiConfig={normalizeAiConfig(settings.ai)}
+                    onHighlightColorChange={(c) => updateSettings({ lastHighlightColor: c })}
+                    onTextColorChange={(c) => updateSettings({ lastTextColor: c })}
+                    onImageSizeChange={(sz: ImageSizePreset) => updateSettings({ imageSize: sz })}
+                    onImportedToNotebook={async (created) => {
+                      await fetchTree();
+                      await openNoteTab(created.note_id);
+                    }}
+                    onDirtyChange={makeDirtyHandler(t.id)}
+                    onToast={showToast}
+                    onOpenAiSettings={() => setSettingsTab('ai')}
+                    onOpenLightbox={handleOpenLightbox}
+                    onOpenBrushModal={openBrushTab}
+                  />
+                );
+              }
+              return (
+                <BrushModal
+                  request={t.request}
+                  isActive={isVis}
+                  onReady={handleBrushReady}
+                  onDirtyChange={makeDirtyHandler(t.id)}
+                  onRequestClose={(dirty) => requestCloseBrushTab(t.id, dirty)}
+                  onClose={() => closeBrushTabImmediate(t.id, true)}
+                  onToast={showToast}
+                />
+              );
+            };
+
+            if (isSplitActive && activeTab && splitTab) {
+              const renderHeader = (t: TabItem, side: 'left' | 'right') => (
+                <div className="split-pane-header">
+                  <div className="split-pane-title">
+                    {t.kind === 'md' ? (
+                      <FileCode2 size={12} />
+                    ) : t.kind === 'brush' ? (
+                      <PenTool size={12} />
+                    ) : (
+                      <FileText size={12} />
+                    )}
+                    <span>{t.title || '未命名笔记'}</span>
+                  </div>
+                  <div className="split-pane-actions">
+                    {(t.kind === 'note' || (t.kind === 'brush' && Boolean(t.request.drawingId))) && (
+                      <button
+                        type="button"
+                        className="split-pane-btn"
+                        title="脱离为独立窗口"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handlePopOutTab(t.id);
+                        }}
+                      >
+                        <ExternalLink size={12} />
+                      </button>
+                    )}
+                    {side === 'right' && (
+                      <button
+                        type="button"
+                        className="split-pane-btn"
+                        data-role="split-close-btn"
+                        title="关闭分屏"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSplitTabId(null);
+                          setFocusedPane('left');
+                        }}
+                      >
+                        <X size={13} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+
+              return (
+                <>
+                  <div
+                    className={`split-pane-column${focusedPane === 'left' ? ' is-focused' : ''}`}
+                    data-role="split-left-pane"
+                    style={{ flex: `0 0 ${(splitRatio * 100).toFixed(2)}%` }}
+                    onMouseDown={() => setFocusedPane('left')}
+                  >
+                    {renderHeader(activeTab, 'left')}
+                    <div className="workspace-pane">
+                      {renderDocOrBrush(activeTab, true)}
+                    </div>
+                  </div>
+                  <div
+                    className="split-resizer"
+                    title="拖拽调整分屏宽度"
+                    onMouseDown={startSplitResize}
+                  />
+                  <div
+                    className={`split-pane-column${focusedPane === 'right' ? ' is-focused' : ''}`}
+                    data-role="split-right-pane"
+                    style={{ flex: '1 1 0%' }}
+                    onMouseDown={() => setFocusedPane('right')}
+                  >
+                    {renderHeader(splitTab, 'right')}
+                    <div className="workspace-pane">
+                      {renderDocOrBrush(splitTab, true)}
+                    </div>
+                  </div>
+                </>
+              );
+            }
+
             return (
               <>
                 {mountedDocTabs.map((t) => {
                   const isVis = t.id === activeTabId;
-                  if (t.kind === 'note') {
-                    const nObj = noteCache.get(t.noteId);
-                    if (!nObj) return null;
-                    return (
-                      <div
-                        key={t.id}
-                        className="workspace-pane"
-                        style={{ display: isVis ? 'flex' : 'none' }}
-                      >
-                        <NoteEditor
-                          note={nObj}
-                          isActive={isVis}
-                          autoOpenBrush={pendingBrushNoteId === nObj.note_id}
-                          onAutoOpenBrushConsumed={handleAutoOpenBrushConsumed}
-                          imageSize={settings.imageSize}
-                          lastHighlightColor={settings.lastHighlightColor}
-                          lastTextColor={settings.lastTextColor}
-                          aiConfig={normalizeAiConfig(settings.ai)}
-                          onHighlightColorChange={(c) => updateSettings({ lastHighlightColor: c })}
-                          onTextColorChange={(c) => updateSettings({ lastTextColor: c })}
-                          onImageSizeChange={(sz: ImageSizePreset) => updateSettings({ imageSize: sz })}
-                          onNoteUpdated={handleNoteUpdated}
-                          onDirtyChange={makeDirtyHandler(t.id)}
-                          onToast={showToast}
-                          onOpenAiSettings={() => setSettingsTab('ai')}
-                          onOpenLightbox={handleOpenLightbox}
-                          onOpenBrushModal={openBrushTab}
-                        />
-                      </div>
-                    );
-                  }
                   return (
                     <div
                       key={t.id}
                       className="workspace-pane"
                       style={{ display: isVis ? 'flex' : 'none' }}
                     >
-                      <MdDocumentView
-                        filePath={t.filePath}
-                        fileName={t.fileName}
-                        baseDir={t.baseDir}
-                        initialMarkdown={t.initialMarkdown}
-                        isActive={isVis}
-                        imageSize={settings.imageSize}
-                        lastHighlightColor={settings.lastHighlightColor}
-                        lastTextColor={settings.lastTextColor}
-                        aiConfig={normalizeAiConfig(settings.ai)}
-                        onHighlightColorChange={(c) => updateSettings({ lastHighlightColor: c })}
-                        onTextColorChange={(c) => updateSettings({ lastTextColor: c })}
-                        onImageSizeChange={(sz: ImageSizePreset) => updateSettings({ imageSize: sz })}
-                        onImportedToNotebook={async (created) => {
-                          await fetchTree();
-                          await openNoteTab(created.note_id);
-                        }}
-                        onDirtyChange={makeDirtyHandler(t.id)}
-                        onToast={showToast}
-                        onOpenAiSettings={() => setSettingsTab('ai')}
-                        onOpenLightbox={handleOpenLightbox}
-                        onOpenBrushModal={openBrushTab}
-                      />
+                      {renderDocOrBrush(t, isVis)}
                     </div>
                   );
                 })}
@@ -1421,15 +1793,7 @@ export const App: React.FC = () => {
                       className="workspace-pane"
                       style={{ display: isVis ? 'flex' : 'none' }}
                     >
-                      <BrushModal
-                        request={bt.request}
-                        isActive={isVis}
-                        onReady={handleBrushReady}
-                        onDirtyChange={makeDirtyHandler(bt.id)}
-                        onRequestClose={(dirty) => requestCloseBrushTab(bt.id, dirty)}
-                        onClose={() => closeBrushTabImmediate(bt.id, true)}
-                        onToast={showToast}
-                      />
+                      {renderDocOrBrush(bt, isVis)}
                     </div>
                   );
                 })}
@@ -1480,8 +1844,8 @@ export const App: React.FC = () => {
         <div className="md-drop-overlay">
           <div className="md-drop-card">
             <FileCode2 size={38} />
-            <div>松开鼠标，立即以排版格式打开 .md 文档</div>
-            <span>不看源码 · 可直接修改回写或导入笔记本</span>
+            <div>松开鼠标，立即打开 .md 或导入 Excalidraw 绘图</div>
+            <span>.md 排版编辑 · .excalidraw / .excalidraw.md 自动转为可编辑矢量画板</span>
           </div>
         </div>
       )}

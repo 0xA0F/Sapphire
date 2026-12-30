@@ -443,10 +443,10 @@ function registerIpc() {
 
   ipcMain.handle('notebook:openMdDialog', async () => {
     const res = await dialog.showOpenDialog(mainWindow, {
-      title: '打开 Markdown / 文本文档',
+      title: '打开 Markdown / Excalidraw / 文本文档',
       properties: ['openFile'],
       filters: [
-        { name: 'Markdown / 文本文档', extensions: ['md', 'markdown', 'mdown', 'txt'] },
+        { name: 'Markdown / Excalidraw / 文本', extensions: ['md', 'markdown', 'mdown', 'txt', 'excalidraw'] },
         { name: '所有文件', extensions: ['*'] },
       ],
     });
@@ -586,6 +586,154 @@ function registerIpc() {
       return { ok: true };
     }
     return { ok: false };
+  });
+
+  ipcMain.handle('notebook:dockPopOutWindow', async (evt, payload) => {
+    const senderWin = BrowserWindow.fromWebContents(evt.sender);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('tab:dock-preview', { active: false });
+      mainWindow.webContents.send('tab:dock-back', {
+        noteId: payload?.noteId ? String(payload.noteId) : '',
+        drawingId: payload?.drawingId ? String(payload.drawingId) : '',
+        title: payload?.title ? String(payload.title) : '',
+      });
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+    if (senderWin && !senderWin.isDestroyed() && senderWin !== mainWindow) {
+      senderWin.close();
+    }
+    return { ok: true };
+  });
+
+  ipcMain.handle('notebook:openPopOutWindow', async (_evt, payload) => {
+    const noteId = payload?.noteId ? String(payload.noteId) : '';
+    const drawingId = payload?.drawingId ? String(payload.drawingId) : '';
+    const title = payload?.title ? String(payload.title).slice(0, 80) : 'Sapphire';
+    const qs = new URLSearchParams({ popout: '1' });
+    if (noteId) qs.set('noteId', noteId);
+    if (drawingId) qs.set('drawingId', drawingId);
+    const base =
+      process.env.ELECTRON_DEV === '1'
+        ? 'http://localhost:5173'
+        : `http://127.0.0.1:${activePort}`;
+    const popW = 980;
+    const popH = 700;
+    let spawnX;
+    let spawnY;
+    if (typeof payload?.x === 'number' && typeof payload?.y === 'number') {
+      const display = screen.getDisplayNearestPoint({ x: Math.round(payload.x), y: Math.round(payload.y) });
+      const wa = display.workArea;
+      spawnX = Math.max(wa.x, Math.min(wa.x + wa.width - popW, Math.round(payload.x)));
+      spawnY = Math.max(wa.y, Math.min(wa.y + wa.height - popH, Math.round(payload.y)));
+    }
+    const popWin = new BrowserWindow({
+      width: popW,
+      height: popH,
+      ...(typeof spawnX === 'number' && typeof spawnY === 'number' ? { x: spawnX, y: spawnY } : {}),
+      minWidth: 520,
+      minHeight: 420,
+      title,
+      titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+      ...(process.platform === 'darwin' ? { trafficLightPosition: { x: 14, y: 12 } } : {}),
+      backgroundColor: '#1e1e24',
+      webPreferences: {
+        preload: path.join(__dirname, 'preload.cjs'),
+        contextIsolation: true,
+        nodeIntegration: false,
+      },
+    });
+    await popWin.loadURL(`${base}/?${qs.toString()}`);
+
+    // Chrome-style magnetic re-dock when dragging pop-out window back over main window's TabBar!
+    let inDockZone = false;
+    let docked = false;
+    let spawnGuardUntil = Date.now() + 550;
+
+    const isOverMainTabBar = () => {
+      if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized() || !mainWindow.isVisible()) {
+        return false;
+      }
+      if (popWin.isDestroyed()) return false;
+      const mb = mainWindow.getBounds();
+      const pb = popWin.getBounds();
+      const topCenterX = pb.x + pb.width * 0.5;
+      const topY = pb.y + 18;
+      // Magnet strip covers main window top tabbar band (generous vertical slack for effortless snap)
+      return (
+        topCenterX >= mb.x + 24 &&
+        topCenterX <= mb.x + mb.width - 24 &&
+        topY >= mb.y - 26 &&
+        topY <= mb.y + 76
+      );
+    };
+
+    const setPreview = (active) => {
+      if (inDockZone === active) return;
+      inDockZone = active;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('tab:dock-preview', { active, title });
+      }
+      if (!popWin.isDestroyed()) {
+        try {
+          popWin.setOpacity(active ? 0.8 : 1);
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const performDockBack = () => {
+      if (docked) return;
+      docked = true;
+      setPreview(false);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('tab:dock-back', { noteId, drawingId, title });
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+      }
+      if (!popWin.isDestroyed()) {
+        popWin.close();
+      }
+    };
+
+    popWin.on('move', () => {
+      if (docked || Date.now() < spawnGuardUntil) return;
+      setPreview(isOverMainTabBar());
+    });
+
+    popWin.on('moved', () => {
+      if (docked || Date.now() < spawnGuardUntil) return;
+      if (isOverMainTabBar()) {
+        performDockBack();
+      } else {
+        setPreview(false);
+      }
+    });
+
+    popWin.on('closed', () => {
+      setPreview(false);
+    });
+
+    popWin.webContents.setWindowOpenHandler(({ url: ext }) => {
+      if (/^https?:\/\//i.test(ext)) shell.openExternal(ext);
+      return { action: 'deny' };
+    });
+    popWin.webContents.on('will-prevent-unload', (event) => {
+      const choice = dialog.showMessageBoxSync(popWin, {
+        type: 'warning',
+        buttons: ['取消', '放弃未保存内容并关闭'],
+        defaultId: 0,
+        cancelId: 0,
+        title: '有未保存的绘图',
+        message: '当前独立窗口有未保存的画板内容',
+        detail: '直接关闭会丢失未保存的内容，建议先保存。',
+      });
+      if (choice === 1) event.preventDefault();
+    });
+    return { ok: true, id: popWin.id };
   });
 
   ipcMain.handle('notebook:showDataFolder', () => {
@@ -944,7 +1092,7 @@ async function createWindow() {
       cancelId: 0,
       title: '有未保存的绘图',
       message: '当前有未保存的画板绘制内容',
-      detail: '直接关闭窗口或退出将会丢失未保存的内容。\n建议点击「取消」返回画板，再点击右上角「确定并插入 / 确定并更新」保存。',
+      detail: '直接关闭窗口或退出将会丢失未保存的内容。\n建议点击「取消」返回画板，再点击右上角「保存插入 / 保存更新」保存。',
     });
     if (choice === 1) {
       event.preventDefault();
@@ -1090,13 +1238,21 @@ app.on('window-all-closed', () => {
   }
 });
 
-app.on('before-quit', () => {
+app.on('will-quit', () => {
   if (server) {
     try {
       server.close();
     } catch {
       // ignore
     }
+    server = null;
   }
-  if (notebookDb) notebookDb.close();
+  if (notebookDb) {
+    try {
+      notebookDb.close();
+    } catch {
+      // ignore
+    }
+    notebookDb = null;
+  }
 });

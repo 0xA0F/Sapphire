@@ -149,9 +149,16 @@ export interface BrushBinding {
   fixed?: boolean;
 }
 
+export interface BrushCrop {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export interface BrushElement {
   id: string;
-  type: Exclude<BrushToolId, 'select' | 'eraser' | 'pan'>;
+  type: Exclude<BrushToolId, 'select' | 'pan'> | 'image';
   color: string;
   isRainbow?: boolean;
   width: number;
@@ -169,6 +176,10 @@ export interface BrushElement {
   pos?: BrushPoint;
   text?: string;
   fontSize?: number;
+  imageFileName?: string;
+  naturalWidth?: number;
+  naturalHeight?: number;
+  crop?: BrushCrop;
   seed?: number;
   createdAt?: number;
 }
@@ -300,6 +311,22 @@ export interface DesktopBridge {
     updatedAt?: string;
   }) => Promise<{ ok?: boolean; canceled?: boolean; filePath?: string }>;
   openExternalUrl: (url: string) => Promise<{ ok: boolean }>;
+  openPopOutWindow?: (payload: {
+    noteId?: string;
+    drawingId?: string;
+    title?: string;
+    x?: number;
+    y?: number;
+  }) => Promise<{ ok: boolean; id?: number }>;
+  onDockEvent?: (
+    channel: 'tab:dock-preview' | 'tab:dock-back',
+    cb: (data: any) => void
+  ) => () => void;
+  dockPopOutWindow?: (payload: {
+    noteId?: string;
+    drawingId?: string;
+    title?: string;
+  }) => Promise<{ ok: boolean }>;
   showDataFolder: () => Promise<{ ok: boolean }>;
   openFolder?: (dirPath: string) => Promise<{ ok: boolean; error?: string }>;
   trashDirectory?: (dirPath: string) => Promise<{ ok: boolean; error?: string }>;

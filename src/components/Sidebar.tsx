@@ -1049,7 +1049,7 @@ export const Sidebar: React.FC<Props> = ({
           <button
             type="button"
             className="sb-action-btn"
-            title={`打开本地 .md 文档 (${modCombo('O')}，也支持直接拖入窗口)`}
+            title={`打开本地 .md / .excalidraw (${modCombo('O')}，支持直接拖入窗口)`}
             onClick={onOpenMdFile}
           >
             <FileUp size={16} />

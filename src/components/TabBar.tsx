@@ -1,5 +1,19 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { FileText, FileCode2, PenTool, X, Plus, PanelLeft, Sun, Moon, Minus, Palette, Check } from 'lucide-react';
+import {
+  FileText,
+  FileCode2,
+  PenTool,
+  X,
+  Plus,
+  PanelLeft,
+  Sun,
+  Moon,
+  Minus,
+  Palette,
+  Check,
+  Columns2,
+  ExternalLink,
+} from 'lucide-react';
 import type { TabItem, ThemeId, ThemePolarity } from '../types';
 import { DARK_THEMES, LIGHT_THEMES, type ThemeDefinition } from '../services/themes';
 import { modCombo } from '../utils/platform';
@@ -7,6 +21,8 @@ import { modCombo } from '../utils/platform';
 interface Props {
   tabs: TabItem[];
   activeTabId: string | null;
+  splitTabId?: string | null;
+  dockPreview?: { active: boolean; title?: string } | null;
   sidebarCollapsed: boolean;
   themeId: ThemeId;
   themePolarity: ThemePolarity;
@@ -17,6 +33,10 @@ interface Props {
   onNewNote: () => void;
   onNewBrushNote: () => void;
   onToggleSidebar: () => void;
+  onToggleSplit?: () => void;
+  onSplitTab?: (id: string) => void;
+  onPopOutTab?: (id: string, pos?: { x: number; y: number }) => void;
+  onReorderTabs?: (fromTabId: string, toTabId: string) => void;
   onSelectTheme: (id: ThemeId) => void;
   onCycleTheme: () => void;
   onZoomChange: (zoom: number) => void;
@@ -25,6 +45,8 @@ interface Props {
 export const TabBar: React.FC<Props> = ({
   tabs,
   activeTabId,
+  splitTabId,
+  dockPreview,
   sidebarCollapsed,
   themeId,
   themePolarity,
@@ -35,13 +57,209 @@ export const TabBar: React.FC<Props> = ({
   onNewNote,
   onNewBrushNote,
   onToggleSidebar,
+  onToggleSplit,
+  onSplitTab,
+  onPopOutTab,
+  onReorderTabs,
   onSelectTheme,
   onCycleTheme,
   onZoomChange,
 }) => {
+  const tabbarRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pickerRef = useRef<HTMLDivElement | null>(null);
+  const ctxRef = useRef<HTMLDivElement | null>(null);
   const [themePickerOpen, setThemePickerOpen] = useState(false);
+  const [tabCtx, setTabCtx] = useState<{ tabId: string; x: number; y: number } | null>(null);
+  const [tearGhost, setTearGhost] = useState<{
+    tabId: string;
+    title: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
+  const tearRef = useRef<{
+    tabId: string;
+    title: string;
+    canPopOut: boolean;
+    startX: number;
+    startY: number;
+    barTop: number;
+    barBottom: number;
+    tearing: boolean;
+    reordered: boolean;
+    fromIdx: number;
+    targetIdx: number;
+    stride: number;
+    minDx: number;
+    maxDx: number;
+    items: { id: string; el: HTMLElement; left: number; width: number; midX: number }[];
+  } | null>(null);
+  const suppressTabClickRef = useRef(false);
+  const onPopOutTabRef = useRef(onPopOutTab);
+  onPopOutTabRef.current = onPopOutTab;
+  const onReorderTabsRef = useRef(onReorderTabs);
+  onReorderTabsRef.current = onReorderTabs;
+
+  useEffect(() => {
+    const clearTransforms = (items: { el: HTMLElement }[]) => {
+      for (const it of items) {
+        it.el.style.transition = '';
+        it.el.style.transform = '';
+      }
+    };
+
+    const onMove = (e: PointerEvent) => {
+      const tr = tearRef.current;
+      if (!tr) return;
+      const rawDx = e.clientX - tr.startX;
+      const rawDy = e.clientY - tr.startY;
+      const distOutY = Math.max(0, tr.barTop - e.clientY, e.clientY - tr.barBottom);
+
+      // Instant, sensitive Chrome-like tear-off detection (~20px pull down, zero dead zone!)
+      // Hysteresis: once tearing, stay tearing until cursor actually returns inside the tabbar strip.
+      const enterTear =
+        tr.canPopOut &&
+        (distOutY > 8 || (rawDy > 22 && Math.abs(rawDy) > Math.abs(rawDx) * 0.45) || (rawDy < -20 && Math.abs(rawDy) > Math.abs(rawDx) * 0.45));
+      const stayTear = tr.tearing && tr.canPopOut && e.clientY > tr.barBottom - 4;
+      const tearing = tr.tearing ? (stayTear || distOutY > 2) : enterTear;
+
+      if (tearing !== tr.tearing) {
+        tr.tearing = tearing;
+        if (tearing) {
+          setDraggingTabId(null);
+          document.body.style.cursor = 'grabbing';
+          // Smoothly close the gap inside TabBar when tearing out, just like Chrome!
+          for (let i = 0; i < tr.items.length; i++) {
+            const it = tr.items[i];
+            if (i === tr.fromIdx) {
+              it.el.style.transition = 'opacity 100ms ease';
+              it.el.style.transform = '';
+            } else {
+              it.el.style.transition = 'transform 160ms cubic-bezier(0.2, 0.9, 0.25, 1)';
+              it.el.style.transform =
+                i > tr.fromIdx ? `translate3d(${-tr.stride}px, 0, 0)` : 'translate3d(0, 0, 0)';
+            }
+          }
+        } else {
+          document.body.style.cursor = '';
+        }
+      }
+
+      if (tearing) {
+        setTearGhost({
+          tabId: tr.tabId,
+          title: tr.title,
+          x: e.clientX,
+          y: e.clientY,
+        });
+        return;
+      }
+      setTearGhost((cur) => (cur ? null : cur));
+
+      // True Chrome-style 120fps GPU-translated horizontal drag (zero DOM thrashing!)
+      if (!tr.reordered && Math.abs(rawDx) < 5 && Math.abs(rawDy) < 5) return;
+      if (!tr.reordered) {
+        tr.reordered = true;
+        setDraggingTabId(tr.tabId);
+        document.body.style.cursor = 'grabbing';
+      }
+
+      const clampedDx = Math.max(tr.minDx, Math.min(tr.maxDx, rawDx));
+      // Subtle immediate vertical lift when pulling downward so user feels intent from pixel 1!
+      const liftY = tr.canPopOut ? Math.max(-6, Math.min(18, rawDy * 0.55)) : 0;
+      const draggedItem = tr.items[tr.fromIdx];
+
+      // Use cursor clientX against un-shifted slot midpoints so WIDE tabs drop cleanly past NARROW tabs!
+      let targetIdx = tr.fromIdx;
+      for (let i = 0; i < tr.items.length; i++) {
+        if (i === tr.fromIdx) continue;
+        if (i > tr.fromIdx && e.clientX > tr.items[i].midX) {
+          targetIdx = i;
+        } else if (i < tr.fromIdx && e.clientX < tr.items[i].midX) {
+          targetIdx = i;
+          break;
+        }
+      }
+      tr.targetIdx = targetIdx;
+
+      // Dragged tab glued 1:1 to cursor with zero transition lag (+ subtle vertical lift hint)
+      draggedItem.el.style.transition = 'none';
+      draggedItem.el.style.transform = `translate3d(${clampedDx.toFixed(1)}px, ${liftY.toFixed(1)}px, 0)`;
+
+      // Siblings smoothly glide aside with spring-like easing!
+      for (let i = 0; i < tr.items.length; i++) {
+        if (i === tr.fromIdx) continue;
+        const el = tr.items[i].el;
+        let shift = 0;
+        if (targetIdx > tr.fromIdx && i > tr.fromIdx && i <= targetIdx) {
+          shift = -tr.stride;
+        } else if (targetIdx < tr.fromIdx && i >= targetIdx && i < tr.fromIdx) {
+          shift = tr.stride;
+        }
+        el.style.transition = 'transform 180ms cubic-bezier(0.2, 0.9, 0.25, 1)';
+        el.style.transform = `translate3d(${shift}px, 0, 0)`;
+      }
+    };
+
+    const onUp = (e: PointerEvent) => {
+      const tr = tearRef.current;
+      tearRef.current = null;
+      document.body.style.cursor = '';
+      setTearGhost(null);
+      setDraggingTabId(null);
+      if (!tr) return;
+
+      // Clear inline GPU transforms cleanly before committing React order (zero bounce!)
+      clearTransforms(tr.items);
+
+      if (tr.tearing || tr.reordered) {
+        suppressTabClickRef.current = true;
+        window.setTimeout(() => {
+          suppressTabClickRef.current = false;
+        }, 80);
+      }
+      if (tr.tearing && tr.canPopOut) {
+        // Spawn standalone window centered right on its titlebar under the user's cursor!
+        onPopOutTabRef.current?.(tr.tabId, {
+          x: Math.round(e.screenX - 490),
+          y: Math.round(e.screenY - 18),
+        });
+      } else if (tr.reordered && tr.targetIdx !== tr.fromIdx) {
+        const toId = tr.items[tr.targetIdx]?.id;
+        if (toId && toId !== tr.tabId) {
+          onReorderTabsRef.current?.(tr.tabId, toId);
+        }
+      }
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    return () => {
+      document.body.style.cursor = '';
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!tabCtx) return;
+    const onDown = (e: MouseEvent) => {
+      if (ctxRef.current && !ctxRef.current.contains(e.target as Node)) {
+        setTabCtx(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setTabCtx(null);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [tabCtx]);
 
   useEffect(() => {
     const activeEl = scrollRef.current?.querySelector('.tab-pill.active') as HTMLElement | null;
@@ -110,7 +328,10 @@ export const TabBar: React.FC<Props> = ({
   };
 
   return (
-    <div className={`tabbar${sidebarCollapsed ? ' is-sidebar-collapsed' : ''}`}>
+    <div
+      ref={tabbarRef}
+      className={`tabbar${sidebarCollapsed ? ' is-sidebar-collapsed' : ''}${dockPreview?.active ? ' is-dock-target' : ''}`}
+    >
       <div className="tabbar-left">
         {sidebarCollapsed && (
           <button
@@ -131,8 +352,62 @@ export const TabBar: React.FC<Props> = ({
             return (
               <div
                 key={tab.id}
-                className={`tab-pill${active ? ' active' : ''}${tab.kind === 'md' ? ' is-md' : ''}${tab.kind === 'brush' ? ' is-brush-tab' : ''}`}
-                onClick={() => onSelectTab(tab.id)}
+                data-tab-id={tab.id}
+                className={`tab-pill${active ? ' active' : ''}${tab.id === splitTabId ? ' is-split-target' : ''}${tearGhost?.tabId === tab.id ? ' is-tearing' : ''}${draggingTabId === tab.id ? ' is-reordering' : ''}${tab.kind === 'md' ? ' is-md' : ''}${tab.kind === 'brush' ? ' is-brush-tab' : ''}`}
+                onClick={() => {
+                  if (suppressTabClickRef.current) return;
+                  onSelectTab(tab.id);
+                }}
+                onPointerDown={(e) => {
+                  if (e.button !== 0 || (e.target as HTMLElement)?.closest?.('.tab-close')) return;
+                  const canPopOut =
+                    tab.kind === 'note' ||
+                    (tab.kind === 'brush' && Boolean(tab.request.drawingId));
+                  const barRect = tabbarRef.current?.getBoundingClientRect();
+                  const container = scrollRef.current;
+                  if (!barRect || !container) return;
+                  const pillEls = Array.from(
+                    container.querySelectorAll<HTMLElement>('.tab-pill[data-tab-id]')
+                  );
+                  const items = pillEls.map((el) => {
+                    const r = el.getBoundingClientRect();
+                    return { id: el.dataset.tabId || '', el, left: r.left, width: r.width, midX: r.left + r.width * 0.5 };
+                  });
+                  const fromIdx = items.findIndex((it) => it.id === tab.id);
+                  if (fromIdx < 0) return;
+                  const gap =
+                    items.length >= 2
+                      ? Math.max(0, items[1].left - (items[0].left + items[0].width))
+                      : 6;
+                  const stride = items[fromIdx].width + gap;
+                  const firstLeft = items[0].left;
+                  const lastRight = items[items.length - 1].left + items[items.length - 1].width;
+                  const self = items[fromIdx];
+                  tearRef.current = {
+                    tabId: tab.id,
+                    title: tab.title || '未命名笔记',
+                    canPopOut,
+                    startX: e.clientX,
+                    startY: e.clientY,
+                    barTop: barRect.top,
+                    barBottom: barRect.bottom,
+                    tearing: false,
+                    reordered: false,
+                    fromIdx,
+                    targetIdx: fromIdx,
+                    stride,
+                    minDx: firstLeft - self.left - 8,
+                    maxDx: lastRight - (self.left + self.width) + 8,
+                    items,
+                  };
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const x = Math.min(window.innerWidth - 190, e.clientX);
+                  const y = Math.min(window.innerHeight - 140, e.clientY);
+                  setTabCtx({ tabId: tab.id, x, y });
+                }}
                 onMouseDown={(e) => {
                   if (e.button === 1) e.preventDefault();
                 }}
@@ -197,6 +472,17 @@ export const TabBar: React.FC<Props> = ({
       </div>
 
       <div className="tabbar-right">
+        {onToggleSplit && (
+          <button
+            type="button"
+            className={`tb-icon-btn icon-only${splitTabId ? ' is-active' : ''}`}
+            data-role="tabbar-split-btn"
+            title={splitTabId ? '关闭左右分屏' : '左右分屏并排查看两篇笔记'}
+            onClick={onToggleSplit}
+          >
+            <Columns2 size={14} />
+          </button>
+        )}
         <button
           type="button"
           className="tb-icon-btn icon-only"
@@ -280,6 +566,92 @@ export const TabBar: React.FC<Props> = ({
           </button>
         </div>
       </div>
+
+      {dockPreview?.active && (
+        <div className="tab-dock-banner" data-role="tab-dock-banner">
+          松开即可将「{dockPreview.title || '窗口'}」吸回标签栏
+        </div>
+      )}
+
+      {tearGhost && (
+        <div
+          className="tab-tear-window-preview"
+          data-role="tab-tear-ghost"
+          style={{ left: `${tearGhost.x - 110}px`, top: `${tearGhost.y - 16}px` }}
+        >
+          <div className="tear-preview-bar">
+            <span className="tear-dot r" />
+            <span className="tear-dot y" />
+            <span className="tear-dot g" />
+            <span className="tear-preview-title">{tearGhost.title}</span>
+          </div>
+          <div className="tear-preview-body">
+            <div className="tear-line title" />
+            <div className="tear-line" />
+            <div className="tear-line short" />
+            <div className="tear-preview-hint">松开脱离为独立窗口</div>
+          </div>
+        </div>
+      )}
+
+      {tabCtx && (() => {
+        const ctxTab = tabs.find((t) => t.id === tabCtx.tabId);
+        if (!ctxTab) return null;
+        const canPopOut =
+          ctxTab.kind === 'note' ||
+          (ctxTab.kind === 'brush' && Boolean(ctxTab.request.drawingId));
+        return (
+          <div
+            ref={ctxRef}
+            className="context-menu tab-ctx-menu"
+            data-role="tab-ctx-menu"
+            style={{ left: `${tabCtx.x}px`, top: `${tabCtx.y}px`, position: 'fixed', zIndex: 1200 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {onSplitTab && (
+              <button
+                type="button"
+                className="ctx-item"
+                data-role="tab-ctx-split"
+                onClick={() => {
+                  setTabCtx(null);
+                  onSplitTab(ctxTab.id);
+                }}
+              >
+                <Columns2 size={14} />
+                <span>向右分屏打开</span>
+              </button>
+            )}
+            {onPopOutTab && canPopOut && (
+              <button
+                type="button"
+                className="ctx-item"
+                data-role="tab-ctx-popout"
+                onClick={() => {
+                  setTabCtx(null);
+                  onPopOutTab(ctxTab.id);
+                }}
+              >
+                <ExternalLink size={14} />
+                <span>脱离为独立窗口</span>
+              </button>
+            )}
+            <div className="ctx-divider" />
+            <button
+              type="button"
+              className="ctx-item is-danger"
+              data-role="tab-ctx-close"
+              onClick={() => {
+                setTabCtx(null);
+                onCloseTab(ctxTab.id);
+              }}
+            >
+              <X size={14} />
+              <span>关闭标签</span>
+            </button>
+          </div>
+        );
+      })()}
     </div>
   );
 };

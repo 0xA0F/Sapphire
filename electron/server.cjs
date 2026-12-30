@@ -392,7 +392,27 @@ function createNotebookServer(dbOrController, distDir) {
       }
       if (pathname === '/api/md/import-asset' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        const info = resolveSafeLocalAsset(body.baseDir, body.relPath);
+        let info = resolveSafeLocalAsset(body.baseDir, body.relPath);
+        if (!info && body.fallbackSearch && body.baseDir && body.relPath) {
+          const baseName = path.basename(decodeURIComponent(String(body.relPath)));
+          const ext = path.extname(baseName).toLowerCase();
+          if (baseName && baseName !== '.' && baseName !== '..' && ALLOWED_IMAGE_EXT.has(ext)) {
+            const subDirs = ['', '附件', 'attachments', 'assets', 'Excalidraw', 'images'];
+            let cur = path.resolve(body.baseDir);
+            outer: for (let depth = 0; depth < 4; depth++) {
+              for (const sub of subDirs) {
+                const cand = sub ? path.join(cur, sub, baseName) : path.join(cur, baseName);
+                if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+                  info = { filePath: cand, ext, mime: MIME_MAP[ext] || 'application/octet-stream' };
+                  break outer;
+                }
+              }
+              const parent = path.dirname(cur);
+              if (parent === cur) break;
+              cur = parent;
+            }
+          }
+        }
         if (!info) return sendJson(res, 404, { error: '找不到本地图片资源' });
         const buffer = fs.readFileSync(info.filePath);
         const saved = db.saveImageBuffer({

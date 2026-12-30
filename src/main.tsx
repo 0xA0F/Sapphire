@@ -1,6 +1,7 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { App } from './App';
+import { PopOutWindow } from './components/PopOutWindow';
 import './styles/app.css';
 
 interface ErrState {
@@ -83,10 +84,19 @@ class ErrorBoundary extends React.Component<{ children: React.ReactNode }, ErrSt
   }
 }
 
+const searchParams = new URLSearchParams(window.location.search);
+const isPopOut = searchParams.get('popout') === '1';
+const popOutNoteId = searchParams.get('noteId') || '';
+const popOutDrawingId = searchParams.get('drawingId') || '';
+
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <ErrorBoundary>
-      <App />
+      {isPopOut ? (
+        <PopOutWindow noteId={popOutNoteId} drawingId={popOutDrawingId} />
+      ) : (
+        <App />
+      )}
     </ErrorBoundary>
   </React.StrictMode>
 );

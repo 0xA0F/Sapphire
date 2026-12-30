@@ -168,10 +168,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ filePath, content }),
     }),
-  importMdAsset: (baseDir: string, relPath: string, ownerId = 'md_import') =>
+  importMdAsset: (baseDir: string, relPath: string, ownerId = 'md_import', fallbackSearch = false) =>
     request<ImageUploadResult>('/api/md/import-asset', {
       method: 'POST',
-      body: JSON.stringify({ baseDir, relPath, ownerId }),
+      body: JSON.stringify({ baseDir, relPath, ownerId, fallbackSearch }),
     }),
 
   // Export assets helper (browser fallback)

@@ -12,6 +12,7 @@ contextBridge.exposeInMainWorld('desktopBridge', {
   saveHtmlExport: (payload) => ipcRenderer.invoke('notebook:saveHtmlExport', payload),
   exportPdf: (payload) => ipcRenderer.invoke('notebook:exportPdf', payload),
   openExternalUrl: (url) => ipcRenderer.invoke('notebook:openExternalUrl', url),
+  openPopOutWindow: (payload) => ipcRenderer.invoke('notebook:openPopOutWindow', payload),
   showDataFolder: () => ipcRenderer.invoke('notebook:showDataFolder'),
   openFolder: (dirPath) => ipcRenderer.invoke('notebook:openFolder', dirPath),
   trashDirectory: (dirPath) => ipcRenderer.invoke('notebook:trashDirectory', dirPath),
@@ -30,6 +31,14 @@ contextBridge.exposeInMainWorld('desktopBridge', {
     ipcRenderer.on(channel, listener);
     return () => ipcRenderer.removeListener(channel, listener);
   },
+  onDockEvent: (channel, cb) => {
+    const allowed = new Set(['tab:dock-preview', 'tab:dock-back']);
+    if (!allowed.has(channel) || typeof cb !== 'function') return () => {};
+    const listener = (_e, data) => cb(data);
+    ipcRenderer.on(channel, listener);
+    return () => ipcRenderer.removeListener(channel, listener);
+  },
+  dockPopOutWindow: (payload) => ipcRenderer.invoke('notebook:dockPopOutWindow', payload),
   nativeUndo: () => ipcRenderer.invoke('notebook:nativeUndo'),
   nativeRedo: () => ipcRenderer.invoke('notebook:nativeRedo'),
   onFullscreenChange: (cb) => {
