@@ -10,6 +10,7 @@ import type {
   NoteSummary,
   OpenMdResult,
   StorageChangeResult,
+  SyncStatus,
   TabItem,
   ThemeId,
   ThemePolarity,
@@ -80,6 +81,7 @@ export const App: React.FC = () => {
   notesRef.current = notes;
   const [trashCount, setTrashCount] = useState(0);
   const [totalNoteCount, setTotalNoteCount] = useState(0);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
   const [noteCache, setNoteCache] = useState<Map<string, Note>>(new Map());
   const [tabs, setTabs] = useState<TabItem[]>([]);
@@ -1087,6 +1089,29 @@ export const App: React.FC = () => {
     }
   }, [fetchTree]);
 
+  useEffect(() => {
+    let mounted = true;
+    const poll = () => {
+      void api
+        .getSyncStatus()
+        .then((st) => {
+          if (mounted) setSyncStatus(st);
+        })
+        .catch(() => {});
+    };
+    poll();
+    const timer = window.setInterval(poll, 10000);
+    const offSync = window.desktopBridge?.onSyncUpdated?.(() => {
+      void fetchTree();
+      poll();
+    });
+    return () => {
+      mounted = false;
+      window.clearInterval(timer);
+      if (offSync) offSync();
+    };
+  }, [fetchTree]);
+
   const handleToggleFolderCollapse = (folderId: string) => {
     const exists = settings.collapsedFolders.includes(folderId);
     const next = exists
@@ -1510,6 +1535,7 @@ export const App: React.FC = () => {
             folders={folders}
             notes={visibleNotes}
             trashCount={trashCount}
+            syncStatus={syncStatus}
             activeNoteId={activeTab?.kind === 'note' ? activeTab.noteId : null}
             searchQuery={searchQuery}
             activeTab={sidebarTab}
@@ -1886,6 +1912,7 @@ export const App: React.FC = () => {
               : undefined
           }
           onToast={showToast}
+          onSyncStatusChange={setSyncStatus}
           onClose={() => setSettingsTab(null)}
         />
       )}

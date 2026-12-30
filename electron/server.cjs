@@ -173,6 +173,12 @@ function createNotebookServer(dbOrController, distDir) {
     dbOrController && typeof dbOrController.getDb === 'function'
       ? dbOrController
       : { getDb: () => dbOrController };
+  const syncManager = storageController.syncManager || null;
+  const triggerSync = (delayMs = 3000) => {
+    if (syncManager && typeof syncManager.scheduleDebouncedSync === 'function') {
+      syncManager.scheduleDebouncedSync(delayMs);
+    }
+  };
 
   const server = http.createServer(async (req, res) => {
     const db = storageController.getDb();
@@ -237,45 +243,88 @@ function createNotebookServer(dbOrController, distDir) {
         return sendJson(res, 200, storageController.removeRecentDir(body.targetDir));
       }
 
+      // ===== Cloud Sync (built-in, no background daemon) =====
+      if (pathname === '/api/sync/status' && req.method === 'GET') {
+        if (!syncManager) return sendJson(res, 200, { enabled: false, serverUrl: '', hasToken: false, autoSyncIntervalS: 60, syncing: false, lastSyncAt: null, lastError: null, lastSummary: null, fileCount: 0, conflicts: 0 });
+        return sendJson(res, 200, syncManager.getStatus());
+      }
+      if (pathname === '/api/sync/config') {
+        if (!syncManager) return sendJson(res, 501, { error: '当前运行模式不支持云同步' });
+        if (req.method === 'GET') return sendJson(res, 200, syncManager.getConfig());
+        if (req.method === 'PUT' || req.method === 'POST') {
+          const body = await readJsonBody(req);
+          const next = syncManager.saveConfig(body);
+          return sendJson(res, 200, { config: next, status: syncManager.getStatus() });
+        }
+      }
+      if (pathname === '/api/sync/test' && req.method === 'POST') {
+        if (!syncManager) return sendJson(res, 501, { error: '当前运行模式不支持云同步' });
+        const body = await readJsonBody(req);
+        const result = await syncManager.testConnection(body);
+        return sendJson(res, 200, result);
+      }
+      if (pathname === '/api/sync/run' && req.method === 'POST') {
+        if (!syncManager) return sendJson(res, 501, { error: '当前运行模式不支持云同步' });
+        const status = await syncManager.runSync('manual');
+        return sendJson(res, 200, status);
+      }
+
       // ===== Settings =====
       if (pathname === '/api/settings') {
         if (req.method === 'GET') return sendJson(res, 200, db.getSettings());
         if (req.method === 'PUT' || req.method === 'POST') {
           const body = await readJsonBody(req);
-          return sendJson(res, 200, db.saveSettings(body));
+          const saved = db.saveSettings(body);
+          const localOnly = new Set(['zoom', 'sidebarWidth', 'sidebarCollapsed', 'collapsedFolders']);
+          if (body && Object.keys(body).some((k) => !localOnly.has(k))) {
+            triggerSync(3000);
+          }
+          return sendJson(res, 200, saved);
         }
       }
 
       // ===== Folders =====
       if (pathname === '/api/folders/reorder' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        return sendJson(res, 200, db.reorderFolders(body.parent_id, body.ordered_folder_ids));
+        const out = db.reorderFolders(body.parent_id, body.ordered_folder_ids);
+        triggerSync(3000);
+        return sendJson(res, 200, out);
       }
       if (pathname === '/api/folders' && req.method === 'GET') {
         return sendJson(res, 200, db.listFolders());
       }
       if (pathname === '/api/folders' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        return sendJson(res, 200, db.saveFolder(body));
+        const out = db.saveFolder(body);
+        triggerSync(3000);
+        return sendJson(res, 200, out);
       }
       if (pathname.startsWith('/api/folders/')) {
         const folderId = decodeURIComponent(pathname.slice('/api/folders/'.length));
         if (req.method === 'PATCH' || req.method === 'PUT') {
           const body = await readJsonBody(req);
-          return sendJson(res, 200, db.updateFolder(folderId, body));
+          const out = db.updateFolder(folderId, body);
+          triggerSync(3000);
+          return sendJson(res, 200, out);
         }
         if (req.method === 'DELETE') {
-          return sendJson(res, 200, db.deleteFolderSafely(folderId));
+          const out = db.deleteFolderSafely(folderId);
+          triggerSync(3000);
+          return sendJson(res, 200, out);
         }
       }
 
       // ===== Notes =====
       if (pathname === '/api/notes/reorder' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        return sendJson(res, 200, db.reorderNotes(body.folder_id, body.ordered_note_ids));
+        const out = db.reorderNotes(body.folder_id, body.ordered_note_ids);
+        triggerSync(3000);
+        return sendJson(res, 200, out);
       }
       if (pathname === '/api/notes/trash' && req.method === 'DELETE') {
-        return sendJson(res, 200, db.emptyTrash());
+        const out = db.emptyTrash();
+        triggerSync(2500);
+        return sendJson(res, 200, out);
       }
       if (pathname === '/api/notes' && req.method === 'GET') {
         const q = url.searchParams.get('q') || '';
@@ -285,13 +334,17 @@ function createNotebookServer(dbOrController, distDir) {
       }
       if (pathname === '/api/notes' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        return sendJson(res, 200, db.saveNote(body));
+        const out = db.saveNote(body);
+        triggerSync(3000);
+        return sendJson(res, 200, out);
       }
       if (pathname.startsWith('/api/notes/')) {
         const rest = pathname.slice('/api/notes/'.length);
         if (rest.endsWith('/restore') && req.method === 'POST') {
           const noteId = decodeURIComponent(rest.slice(0, -'/restore'.length));
-          return sendJson(res, 200, db.restoreNote(noteId));
+          const out = db.restoreNote(noteId);
+          triggerSync(2500);
+          return sendJson(res, 200, out);
         }
         const noteId = decodeURIComponent(rest);
         if (req.method === 'GET') {
@@ -301,11 +354,15 @@ function createNotebookServer(dbOrController, distDir) {
         }
         if (req.method === 'PUT' || req.method === 'PATCH') {
           const body = await readJsonBody(req);
-          return sendJson(res, 200, db.saveNote({ ...body, note_id: noteId }));
+          const out = db.saveNote({ ...body, note_id: noteId });
+          triggerSync(3000);
+          return sendJson(res, 200, out);
         }
         if (req.method === 'DELETE') {
           const permanent = url.searchParams.get('permanent') === '1';
-          return sendJson(res, 200, db.deleteNote(noteId, permanent));
+          const out = db.deleteNote(noteId, permanent);
+          triggerSync(2500);
+          return sendJson(res, 200, out);
         }
       }
 
@@ -323,6 +380,7 @@ function createNotebookServer(dbOrController, distDir) {
           mime,
           ownerId: body.ownerId || body.owner_id || '',
         });
+        triggerSync(3000);
         return sendJson(res, 200, saved);
       }
       if (pathname.startsWith('/note-img/') && req.method === 'GET') {
@@ -336,7 +394,9 @@ function createNotebookServer(dbOrController, distDir) {
       // ===== Drawings (MacBrush Vector Studio) =====
       if (pathname === '/api/drawings' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        return sendJson(res, 200, db.saveDrawing(body));
+        const out = db.saveDrawing(body);
+        triggerSync(3000);
+        return sendJson(res, 200, out);
       }
       if (pathname.startsWith('/api/drawings/') && req.method === 'GET') {
         const drawingId = decodeURIComponent(pathname.slice('/api/drawings/'.length));

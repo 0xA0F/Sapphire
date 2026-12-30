@@ -254,6 +254,32 @@ export interface BrushModalRequest {
   }) => void;
 }
 
+export interface SyncConfig {
+  enabled: boolean;
+  serverUrl: string;
+  token: string;
+  autoSyncIntervalS: number;
+}
+
+export interface SyncStatus {
+  enabled: boolean;
+  serverUrl: string;
+  hasToken: boolean;
+  autoSyncIntervalS: number;
+  syncing: boolean;
+  lastSyncAt: string | null;
+  lastError: string | null;
+  lastSummary: {
+    uploaded: number;
+    downloaded: number;
+    deletedRemote: number;
+    deletedLocal: number;
+    conflicts: number;
+  } | null;
+  fileCount: number;
+  conflicts: number;
+}
+
 export interface StorageRecentItem {
   path: string;
   exists: boolean;
@@ -324,6 +350,7 @@ export interface DesktopBridge {
     channel: 'tab:dock-preview' | 'tab:dock-back',
     cb: (data: any) => void
   ) => () => void;
+  onSyncUpdated?: (cb: (summary: any) => void) => () => void;
   dockPopOutWindow?: (payload: {
     noteId?: string;
     drawingId?: string;

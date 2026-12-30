@@ -5,13 +5,9 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { NotebookDB, ALLOWED_IMAGE_EXT, MIME_MAP } = require('./db.cjs');
 
-const DEFAULT_SETTINGS = {
+const DEFAULT_SYNCED_SETTINGS = {
   theme: 'light',
-  zoom: 100,
   imageSize: 'medium',
-  sidebarWidth: 280,
-  sidebarCollapsed: false,
-  collapsedFolders: [],
   lastHighlightColor: '#fef08a',
   lastTextColor: '#dc2626',
   ai: {
@@ -21,6 +17,20 @@ const DEFAULT_SETTINGS = {
     model: 'gpt-4o-mini',
     customPrompts: [],
   },
+};
+
+const DEFAULT_LOCAL_UI = {
+  zoom: 100,
+  sidebarWidth: 280,
+  sidebarCollapsed: false,
+  collapsedFolders: [],
+};
+
+const LOCAL_UI_KEYS = new Set(Object.keys(DEFAULT_LOCAL_UI));
+
+const DEFAULT_SETTINGS = {
+  ...DEFAULT_SYNCED_SETTINGS,
+  ...DEFAULT_LOCAL_UI,
 };
 
 const SKIP_DIRS = new Set([
@@ -212,10 +222,12 @@ class VaultStore {
     this.drawingsDir = path.join(this.dataDir, 'drawings');
     this.backupsDir = path.join(this.dataDir, 'backups');
     this.settingsFile = path.join(this.metaDir, 'settings.json');
+    this.localUiFile = path.join(this.metaDir, 'local-ui.json');
     this.foldersFile = path.join(this.metaDir, 'folders.json');
     this.migrationMarker = path.join(this.metaDir, 'migrated-from-sqlite.json');
 
     this.ensureDirs();
+    this.migrateSplitSettings();
 
     if (options.initialSettings) {
       this.saveSettings(options.initialSettings);
@@ -251,7 +263,6 @@ class VaultStore {
       this.trashDir,
       this.attachDir,
       this.drawingsDir,
-      this.backupsDir,
     ]) {
       fs.mkdirSync(d, { recursive: true });
     }
@@ -264,34 +275,101 @@ class VaultStore {
     }
   }
 
-  // ===== Settings (.sapphire/settings.json) =====
-  getSettings() {
+  // ===== Settings (split: .sapphire/settings.json synced, .sapphire/local-ui.json per-device) =====
+  readJsonSafe(filePath) {
     try {
-      if (fs.existsSync(this.settingsFile)) {
-        const raw = JSON.parse(fs.readFileSync(this.settingsFile, 'utf8'));
-        return {
-          ...DEFAULT_SETTINGS,
-          ...raw,
-          ai: {
-            ...DEFAULT_SETTINGS.ai,
-            ...(raw.ai && typeof raw.ai === 'object' ? raw.ai : {}),
-          },
-        };
+      if (fs.existsSync(filePath)) {
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
       }
     } catch {
-      // fall through to defaults
+      // ignore corrupted file
     }
-    return { ...DEFAULT_SETTINGS, ai: { ...DEFAULT_SETTINGS.ai } };
+    return {};
+  }
+
+  migrateSplitSettings() {
+    if (!fs.existsSync(this.settingsFile)) return;
+    const raw = this.readJsonSafe(this.settingsFile);
+    let hasLegacyLocal = false;
+    const extractedLocal = {};
+    const pureSynced = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (LOCAL_UI_KEYS.has(k)) {
+        hasLegacyLocal = true;
+        extractedLocal[k] = v;
+      } else {
+        pureSynced[k] = v;
+      }
+    }
+    if (!hasLegacyLocal) return;
+    const curLocal = this.readJsonSafe(this.localUiFile);
+    const nextLocal = { ...DEFAULT_LOCAL_UI, ...extractedLocal, ...curLocal };
+    atomicWriteFile(this.localUiFile, JSON.stringify(nextLocal, null, 2));
+    atomicWriteFile(this.settingsFile, JSON.stringify(pureSynced, null, 2));
+  }
+
+  getSettings() {
+    const rawSynced = this.readJsonSafe(this.settingsFile);
+    const rawLocal = this.readJsonSafe(this.localUiFile);
+    const synced = {};
+    const fallbackLocal = {};
+    for (const [k, v] of Object.entries(rawSynced)) {
+      if (LOCAL_UI_KEYS.has(k)) fallbackLocal[k] = v;
+      else synced[k] = v;
+    }
+    return {
+      ...DEFAULT_SYNCED_SETTINGS,
+      ...synced,
+      ...DEFAULT_LOCAL_UI,
+      ...fallbackLocal,
+      ...rawLocal,
+      ai: {
+        ...DEFAULT_SYNCED_SETTINGS.ai,
+        ...(synced.ai && typeof synced.ai === 'object' ? synced.ai : {}),
+      },
+    };
   }
 
   saveSettings(partial) {
+    if (!partial || typeof partial !== 'object') return this.getSettings();
     const cur = this.getSettings();
-    const next = { ...cur, ...partial };
-    if (partial && partial.ai && typeof partial.ai === 'object') {
-      next.ai = { ...cur.ai, ...partial.ai };
+
+    const syncedPatch = {};
+    const localPatch = {};
+    let hasSynced = false;
+    let hasLocal = false;
+    for (const [k, v] of Object.entries(partial)) {
+      if (LOCAL_UI_KEYS.has(k)) {
+        localPatch[k] = v;
+        hasLocal = true;
+      } else {
+        syncedPatch[k] = v;
+        hasSynced = true;
+      }
     }
-    atomicWriteFile(this.settingsFile, JSON.stringify(next, null, 2));
-    return next;
+
+    if (hasSynced) {
+      const existingSynced = {};
+      for (const [k, v] of Object.entries(this.readJsonSafe(this.settingsFile))) {
+        if (!LOCAL_UI_KEYS.has(k)) existingSynced[k] = v;
+      }
+      const nextSynced = { ...DEFAULT_SYNCED_SETTINGS, ...existingSynced, ...syncedPatch };
+      if (syncedPatch.ai && typeof syncedPatch.ai === 'object') {
+        nextSynced.ai = { ...cur.ai, ...syncedPatch.ai };
+      } else {
+        nextSynced.ai = cur.ai;
+      }
+      atomicWriteFile(this.settingsFile, JSON.stringify(nextSynced, null, 2));
+    }
+
+    if (hasLocal) {
+      const existingLocal = { ...DEFAULT_LOCAL_UI, ...this.readJsonSafe(this.localUiFile) };
+      const nextLocal = { ...existingLocal, ...localPatch };
+      atomicWriteFile(this.localUiFile, JSON.stringify(nextLocal, null, 2));
+    }
+
+    return this.getSettings();
   }
 
   // ===== Folders (.sapphire/folders.json synced with real OS folders) =====
@@ -1013,6 +1091,7 @@ class VaultStore {
   // ===== One-time lossless auto-migration from legacy SQLite (user_notes.db) =====
   migrateFromLegacySqlite(legacyDbPath) {
     console.log('[Sapphire Vault] Migrating legacy SQLite database to .md Vault...');
+    fs.mkdirSync(this.backupsDir, { recursive: true });
     const bakPath = path.join(this.backupsDir, 'user_notes.db.pre-vault.bak');
     if (!fs.existsSync(bakPath)) {
       fs.copyFileSync(legacyDbPath, bakPath);

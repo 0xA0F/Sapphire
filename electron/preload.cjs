@@ -38,6 +38,12 @@ contextBridge.exposeInMainWorld('desktopBridge', {
     ipcRenderer.on(channel, listener);
     return () => ipcRenderer.removeListener(channel, listener);
   },
+  onSyncUpdated: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const listener = (_e, summary) => cb(summary);
+    ipcRenderer.on('sync:updated', listener);
+    return () => ipcRenderer.removeListener('sync:updated', listener);
+  },
   dockPopOutWindow: (payload) => ipcRenderer.invoke('notebook:dockPopOutWindow', payload),
   nativeUndo: () => ipcRenderer.invoke('notebook:nativeUndo'),
   nativeRedo: () => ipcRenderer.invoke('notebook:nativeRedo'),

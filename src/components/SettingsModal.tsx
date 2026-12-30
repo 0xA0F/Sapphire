@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   ArrowLeftRight,
   Check,
+  Cloud,
   Copy,
   ExternalLink,
   Eye,
@@ -14,6 +15,7 @@ import {
   Minus,
   Palette,
   Plus,
+  RefreshCw,
   RotateCcw,
   Sparkles,
   Trash2,
@@ -24,6 +26,8 @@ import type {
   ImageSizePreset,
   StorageChangeResult,
   StorageInfo,
+  SyncConfig,
+  SyncStatus,
   ThemeId,
 } from '../types';
 import { api } from '../services/api';
@@ -38,7 +42,7 @@ import { isMac, MOD_KEY, SHIFT_KEY, modCombo } from '../utils/platform';
 import { renderEmphasisText } from './HighlightText';
 import { SapphireLogo } from './SapphireLogo';
 
-export type SettingsTab = 'appearance' | 'ai' | 'storage' | 'shortcuts';
+export type SettingsTab = 'appearance' | 'ai' | 'storage' | 'sync' | 'shortcuts';
 
 interface Props {
   initialTab: SettingsTab;
@@ -57,6 +61,7 @@ interface Props {
   onShowDataFolder?: () => void;
   onOpenInBrowser?: (url: string) => void;
   onToast: (msg: string) => void;
+  onSyncStatusChange?: (status: SyncStatus) => void;
   onClose: () => void;
 }
 
@@ -117,6 +122,7 @@ export const SettingsModal: React.FC<Props> = ({
   onShowDataFolder,
   onOpenInBrowser,
   onToast,
+  onSyncStatusChange,
   onClose,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
@@ -131,6 +137,17 @@ export const SettingsModal: React.FC<Props> = ({
   const [showKey, setShowKey] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [syncCfg, setSyncCfg] = useState<SyncConfig>({
+    enabled: false,
+    serverUrl: '',
+    token: '',
+    autoSyncIntervalS: 60,
+  });
+  const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
+  const [showSyncToken, setShowSyncToken] = useState(false);
+  const [syncTesting, setSyncTesting] = useState(false);
+  const [syncRunning, setSyncRunning] = useState(false);
+  const [syncTestMsg, setSyncTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
     setActiveTab(initialTab);
@@ -152,6 +169,22 @@ export const SettingsModal: React.FC<Props> = ({
       mounted = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (activeTab !== 'sync') return;
+    let mounted = true;
+    void Promise.all([api.getSyncConfig(), api.getSyncStatus()])
+      .then(([cfg, st]) => {
+        if (!mounted) return;
+        setSyncCfg(cfg);
+        setSyncStatus(st);
+        onSyncStatusChange?.(st);
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, [activeTab, onSyncStatusChange]);
 
   useEffect(() => {
     if (activeTab !== 'storage') return;
@@ -283,6 +316,15 @@ export const SettingsModal: React.FC<Props> = ({
             >
               <HardDrive size={15} />
               <span>本地存储</span>
+            </button>
+            <button
+              type="button"
+              className={`settings-nav-btn${activeTab === 'sync' ? ' active' : ''}`}
+              data-settings-tab="sync"
+              onClick={() => setActiveTab('sync')}
+            >
+              <Cloud size={15} />
+              <span>云同步</span>
             </button>
             <button
               type="button"
@@ -935,7 +977,7 @@ export const SettingsModal: React.FC<Props> = ({
                         <strong>纯 .md 文件夹库（与 Obsidian 互通）</strong>
                         <span>
                           {renderEmphasisText(
-                            '笔记直接按分组保存为「.md」文件，截图与画板预览存放在「附件/」，矢量源文件保存在「drawings/」，回收站在「.trash/」；设置与排序在「.sapphire/」。若是由旧版迁移而来，原 SQLite 数据会保留在「备份与旧档」中供安全备查。'
+                            '笔记直接按分组保存为「.md」文件，截图与画板预览存放在「附件/」，矢量源文件保存在「drawings/」，回收站在「.trash/」；「.sapphire/settings.json」保存主题/AI 等可同步设置，「.sapphire/local-ui.json」保存缩放与侧栏等本机布局。'
                           )}
                         </span>
                       </div>
@@ -962,6 +1004,212 @@ export const SettingsModal: React.FC<Props> = ({
                             </button>
                           )}
                         </div>
+                      </div>
+                    </div>
+                  </section>
+                </>
+              );
+            })()}
+
+            {activeTab === 'sync' && (() => {
+              const handleSaveSync = async (nextCfg?: SyncConfig) => {
+                const payload = nextCfg || syncCfg;
+                try {
+                  const res = await api.saveSyncConfig(payload);
+                  setSyncCfg(res.config);
+                  setSyncStatus(res.status);
+                  onSyncStatusChange?.(res.status);
+                  onToast('已保存云同步配置');
+                } catch (err: any) {
+                  setSyncTestMsg({ ok: false, text: err?.message || '保存失败' });
+                }
+              };
+              const handleTestSync = async () => {
+                setSyncTesting(true);
+                setSyncTestMsg(null);
+                try {
+                  const res = await api.testSyncConnection({
+                    serverUrl: syncCfg.serverUrl,
+                    token: syncCfg.token,
+                  });
+                  setSyncTestMsg({ ok: true, text: `连接成功 · 云端已有 ${res.serverFileCount} 个文件` });
+                } catch (err: any) {
+                  setSyncTestMsg({ ok: false, text: err?.message || '连接失败' });
+                } finally {
+                  setSyncTesting(false);
+                }
+              };
+              const handleRunSync = async () => {
+                setSyncRunning(true);
+                setSyncTestMsg(null);
+                try {
+                  await api.saveSyncConfig(syncCfg);
+                  const st = await api.runSyncNow();
+                  setSyncStatus(st);
+                  onSyncStatusChange?.(st);
+                  if (st.lastError) {
+                    setSyncTestMsg({ ok: false, text: st.lastError });
+                  } else {
+                    const s = st.lastSummary;
+                    const detail = s
+                      ? `上传 ${s.uploaded} · 下载 ${s.downloaded}${s.conflicts ? ` · 冲突副本 ${s.conflicts}` : ''}`
+                      : '已是最新';
+                    setSyncTestMsg({ ok: true, text: `同步完成（${detail}）` });
+                    onToast('云同步已完成');
+                  }
+                } catch (err: any) {
+                  setSyncTestMsg({ ok: false, text: err?.message || '同步失败' });
+                } finally {
+                  setSyncRunning(false);
+                }
+              };
+              const lastSyncText = syncStatus?.lastSyncAt
+                ? new Date(syncStatus.lastSyncAt).toLocaleString('zh-CN', { hour12: false })
+                : '尚未同步';
+
+              return (
+                <>
+                  <section className="settings-section">
+                    <div className="settings-section-title">内置云同步（无后台常驻软件）</div>
+                    <div className="storage-size-card">
+                      <div className="storage-size-top">
+                        <span className="storage-size-label">
+                          {syncStatus?.syncing
+                            ? '正在同步...'
+                            : syncStatus?.lastError
+                              ? '同步异常'
+                              : syncCfg.enabled
+                                ? '已启用自动同步'
+                                : '未启用'}
+                        </span>
+                        <span className="storage-size-total">
+                          {syncStatus?.fileCount ? `${syncStatus.fileCount} 个文件` : '待同步'}
+                        </span>
+                      </div>
+                      <div className="storage-size-meta">
+                        <span>最近同步：{lastSyncText}</span>
+                        {syncStatus?.lastError && (
+                          <span className="sync-err-inline"> · {syncStatus.lastError}</span>
+                        )}
+                      </div>
+                    </div>
+                  </section>
+
+                  <section className="settings-section">
+                    <label className="sync-toggle-row">
+                      <input
+                        type="checkbox"
+                        checked={syncCfg.enabled}
+                        data-role="sync-enabled-toggle"
+                        onChange={(e) => {
+                          const next = { ...syncCfg, enabled: e.target.checked };
+                          setSyncCfg(next);
+                          void handleSaveSync(next);
+                        }}
+                      />
+                      <span>开启自动双向同步（打开 App / 保存后 3 秒 / 每 {syncCfg.autoSyncIntervalS} 秒检查）</span>
+                    </label>
+
+                    <div className="settings-field">
+                      <label className="settings-field-label">服务器地址</label>
+                      <input
+                        type="text"
+                        className="text-input"
+                        data-role="sync-url-input"
+                        placeholder="https://example.com/sapphire-sync"
+                        value={syncCfg.serverUrl}
+                        onChange={(e) => setSyncCfg((p) => ({ ...p, serverUrl: e.target.value }))}
+                      />
+                    </div>
+
+                    <div className="settings-field">
+                      <label className="settings-field-label">同步密钥（Bearer Token）</label>
+                      <div className="ai-key-row">
+                        <input
+                          type={showSyncToken ? 'text' : 'password'}
+                          className="text-input"
+                          data-role="sync-token-input"
+                          placeholder="在另一台电脑填写相同密钥即可互通"
+                          value={syncCfg.token}
+                          onChange={(e) => setSyncCfg((p) => ({ ...p, token: e.target.value }))}
+                        />
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          title={showSyncToken ? '隐藏密钥' : '显示密钥'}
+                          onClick={() => setShowSyncToken((v) => !v)}
+                        >
+                          {showSyncToken ? <EyeOff size={14} /> : <Eye size={14} />}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          title="复制密钥（用于配置新电脑）"
+                          disabled={!syncCfg.token}
+                          onClick={() => void copyText(syncCfg.token, '已复制同步密钥')}
+                        >
+                          <Copy size={14} />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="settings-btn-row">
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        data-role="sync-save-btn"
+                        onClick={() => void handleSaveSync()}
+                      >
+                        <Check size={14} />
+                        保存配置
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        data-role="sync-test-btn"
+                        disabled={syncTesting || !syncCfg.serverUrl || !syncCfg.token}
+                        onClick={() => void handleTestSync()}
+                      >
+                        {syncTesting ? <Loader2 size={14} className="spin" /> : <Cloud size={14} />}
+                        测试连接
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        data-role="sync-run-btn"
+                        disabled={syncRunning || !syncCfg.serverUrl || !syncCfg.token}
+                        onClick={() => void handleRunSync()}
+                      >
+                        <RefreshCw size={14} className={syncRunning ? 'spin' : ''} />
+                        立即同步
+                      </button>
+                    </div>
+
+                    {syncTestMsg && (
+                      <div
+                        className={`ai-test-status${syncTestMsg.ok ? ' is-ok' : ' is-err'}`}
+                        data-role="sync-test-result"
+                      >
+                        {syncTestMsg.text}
+                      </div>
+                    )}
+                  </section>
+
+                  <section className="settings-section">
+                    <div className="settings-info-list">
+                      <div className="settings-info-item">
+                        <strong>同步范围与隐私</strong>
+                        <span>
+                          {renderEmphasisText(
+                            '双向同步所有「.md」笔记、「附件/」、「drawings/」与「.sapphire/settings.json」（含主题与 AI 配置）；每台电脑的缩放与侧栏布局保存在「.sapphire/local-ui.json」，绝不同步互相覆盖。连接密钥仅保存在本机应用目录，不会上传进笔记库。'
+                          )}
+                        </span>
+                      </div>
+                      <div className="settings-info-item">
+                        <strong>冲突保护</strong>
+                        <span>
+                          如果两台电脑同时改了同一篇笔记，App 会自动把本地修改另存为「sync-conflict」副本并拉取云端版本，不会静默覆盖你的文字；云端删除的文件也会保留 30 天安全备份。
+                        </span>
                       </div>
                     </div>
                   </section>

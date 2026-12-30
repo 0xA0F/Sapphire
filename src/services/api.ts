@@ -10,6 +10,8 @@ import type {
   OpenMdResult,
   StorageChangeResult,
   StorageInfo,
+  SyncConfig,
+  SyncStatus,
 } from '../types';
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
@@ -53,6 +55,22 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ targetDir }),
     }),
+
+  // Cloud Sync (built-in)
+  getSyncStatus: () => request<SyncStatus>('/api/sync/status'),
+  getSyncConfig: () => request<SyncConfig>('/api/sync/config'),
+  saveSyncConfig: (partial: Partial<SyncConfig>) =>
+    request<{ config: SyncConfig; status: SyncStatus }>('/api/sync/config', {
+      method: 'PUT',
+      body: JSON.stringify(partial),
+    }),
+  testSyncConnection: (payload: { serverUrl: string; token: string }) =>
+    request<{ ok: boolean; serverFileCount: number }>('/api/sync/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  runSyncNow: () =>
+    request<SyncStatus>('/api/sync/run', { method: 'POST' }),
 
   // Settings
   getSettings: () => request<AppSettings>('/api/settings'),

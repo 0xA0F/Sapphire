@@ -5,10 +5,12 @@ const path = require('node:path');
 const { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, screen, shell } = require('electron');
 const { VaultStore, ALLOWED_IMAGE_EXT, MIME_MAP } = require('./vault.cjs');
 const { createNotebookServer, listenWithFallback } = require('./server.cjs');
+const { SyncManager } = require('./sync.cjs');
 
 let mainWindow = null;
 let server = null;
 let notebookDb = null;
+let syncManager = null;
 let activePort = 8899;
 
 function getDefaultDataDir() {
@@ -419,6 +421,7 @@ function buildStorageController() {
 
   return {
     getDb: () => notebookDb,
+    syncManager,
     getStorageInfo,
     migrateDataDir,
     switchDataDir,
@@ -1217,6 +1220,15 @@ if (!gotSingleInstanceLock) {
     }
     setupMacMenu();
     notebookDb = new VaultStore(getDataDir());
+    syncManager = new SyncManager({
+      userDataDir: app.getPath('userData'),
+      getVaultDir: () => (notebookDb ? notebookDb.dataDir : getDataDir()),
+      onRemoteUpdated: (summary) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('sync:updated', summary);
+        }
+      },
+    });
     const storageController = buildStorageController();
     server = createNotebookServer(storageController, getDistDir());
     activePort = await listenWithFallback(server, '127.0.0.1', 8899, 8920);
@@ -1225,6 +1237,7 @@ if (!gotSingleInstanceLock) {
 
     registerIpc();
     await createWindow();
+    syncManager.start();
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -1242,6 +1255,14 @@ app.on('window-all-closed', () => {
 });
 
 app.on('will-quit', () => {
+  if (syncManager) {
+    try {
+      syncManager.stop();
+    } catch {
+      // ignore
+    }
+    syncManager = null;
+  }
   if (server) {
     try {
       server.close();

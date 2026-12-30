@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronsDownUp,
   ChevronsUpDown,
+  Cloud,
   Copy,
   FilePlus2,
   FileText,
@@ -29,7 +30,7 @@ import {
   X,
   Check,
 } from 'lucide-react';
-import type { Folder, NoteSummary } from '../types';
+import type { Folder, NoteSummary, SyncStatus } from '../types';
 import type { SettingsTab } from './SettingsModal';
 import { renderEmphasisText } from './HighlightText';
 import { modCombo, modShiftCombo } from '../utils/platform';
@@ -41,6 +42,7 @@ interface Props {
   folders: Folder[];
   notes: NoteSummary[];
   trashCount: number;
+  syncStatus?: SyncStatus | null;
   activeNoteId: string | null;
   searchQuery: string;
   activeTab: SidebarTab;
@@ -144,6 +146,7 @@ export const Sidebar: React.FC<Props> = ({
   folders,
   notes,
   trashCount,
+  syncStatus,
   activeNoteId,
   searchQuery,
   activeTab,
@@ -1300,6 +1303,28 @@ export const Sidebar: React.FC<Props> = ({
       <div className="sidebar-foot">
         <span className="sidebar-foot-brand">蓝宝石</span>
         <div className="sidebar-foot-actions">
+          <button
+            type="button"
+            className="sb-foot-btn"
+            data-role="open-sync-btn"
+            title={
+              syncStatus?.syncing
+                ? '正在云同步...'
+                : syncStatus?.lastError
+                  ? `云同步异常：${syncStatus.lastError}`
+                  : syncStatus?.enabled
+                    ? '云同步已开启（点击管理）'
+                    : '云同步未开启（点击配置）'
+            }
+            onClick={() => onOpenSettings('sync')}
+          >
+            <Cloud size={14} className={syncStatus?.syncing ? 'sync-pulse' : ''} />
+            {syncStatus?.enabled && (
+              <span
+                className={`sb-sync-dot${syncStatus.lastError ? ' is-err' : syncStatus.syncing ? ' is-busy' : ' is-ok'}`}
+              />
+            )}
+          </button>
           <button
             type="button"
             className={`sb-foot-btn${activeTab === 'trash' ? ' active' : ''}`}
