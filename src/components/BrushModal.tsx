@@ -1416,15 +1416,13 @@ export const BrushModal: React.FC<Props> = ({
       }
 
       const t = toolRef.current;
-      // Never intercept wheel for mosaic / pan / eraser — let wheel zoom the canvas!
-      if (t === 'mosaic' || t === 'pan' || t === 'eraser') return false;
+      // Only zoom the whole canvas for select (V) / mosaic / pan / eraser!
+      // Element-level wheel resizing requires activating the matching tool (e.g. T for text).
+      if (t === 'select' || t === 'mosaic' || t === 'pan' || t === 'eraser') return false;
 
       const pt = clientToCanvasPoint(clientX, clientY);
       let targetIdx = -1;
-      if (t === 'select' && selectedIdRef.current) {
-        targetIdx = elementsRef.current.findIndex((el) => el.id === selectedIdRef.current);
-      }
-      if (targetIdx < 0 && pt) {
+      if (pt) {
         if (t === 'text') {
           targetIdx = findHitElementIndex(pt, true);
         } else {
@@ -1435,6 +1433,8 @@ export const BrushModal: React.FC<Props> = ({
       if (targetIdx < 0) return false;
       const el = elementsRef.current[targetIdx];
       if (el.type === 'mosaic' || el.type === 'image') return false;
+      // Only text mode (T) may resize text font size via wheel
+      if (el.type === 'text' && t !== 'text') return false;
 
       const now = nowSec();
       if (lastResizeRef.current.id !== el.id || now - lastResizeRef.current.at > 0.65) {
