@@ -139,6 +139,7 @@ class SyncManager {
       conflicts: 0,
       latencyMs: null,
     };
+    this._lastCheckMs = 0;
   }
 
   getConfig() {
@@ -149,7 +150,8 @@ class SyncManager {
           enabled: Boolean(raw.enabled),
           serverUrl: normalizeServerUrl(raw.serverUrl || ''),
           token: String(raw.token || '').trim(),
-          autoSyncIntervalS: Math.max(15, Math.min(3600, Number(raw.autoSyncIntervalS) || 60)),
+          autoSyncIntervalS: Math.max(30, Math.min(3600, Number(raw.autoSyncIntervalS) || 300)),
+          vaultPath: raw.vaultPath ? path.resolve(String(raw.vaultPath)) : '',
         };
       }
     } catch {
@@ -159,7 +161,8 @@ class SyncManager {
       enabled: false,
       serverUrl: '',
       token: '',
-      autoSyncIntervalS: 60,
+      autoSyncIntervalS: 300,
+      vaultPath: '',
     };
   }
 
@@ -171,8 +174,12 @@ class SyncManager {
       token: partial.token !== undefined ? String(partial.token || '').trim() : cur.token,
       autoSyncIntervalS:
         partial.autoSyncIntervalS !== undefined
-          ? Math.max(15, Math.min(3600, Number(partial.autoSyncIntervalS) || 60))
+          ? Math.max(30, Math.min(3600, Number(partial.autoSyncIntervalS) || 300))
           : cur.autoSyncIntervalS,
+      vaultPath:
+        partial.vaultPath !== undefined
+          ? (partial.vaultPath ? path.resolve(String(partial.vaultPath)) : '')
+          : (cur.vaultPath || (this.getVaultDir ? path.resolve(this.getVaultDir()) : '')),
     };
     fs.mkdirSync(this.userDataDir, { recursive: true });
     fs.writeFileSync(this.configFile, JSON.stringify(next, null, 2), { mode: 0o600 });
@@ -186,6 +193,21 @@ class SyncManager {
       this.scheduleDebouncedSync(400);
     }
     return next;
+  }
+
+  isActiveVaultSynced(cfg, vaultDir) {
+    if (!cfg.enabled || !cfg.serverUrl || !cfg.token) return false;
+    if (!cfg.vaultPath) return true;
+    const a = path.resolve(cfg.vaultPath);
+    const b = path.resolve(vaultDir);
+    return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+  }
+
+  syncOnFocus() {
+    const cfg = this.getConfig();
+    if (!this.isActiveVaultSynced(cfg, this.getVaultDir())) return;
+    if (Date.now() - this._lastCheckMs < 15000) return;
+    void this.runSync('focus');
   }
 
   getStateFile(vaultDir) {
@@ -212,7 +234,7 @@ class SyncManager {
     fs.writeFileSync(fp, JSON.stringify(snap, null, 2));
   }
 
-  scanLocal(vaultDir) {
+  scanLocal(vaultDir, prevSnap = {}) {
     const out = {};
     if (!fs.existsSync(vaultDir)) return out;
     const walk = (dir, relBase) => {
@@ -231,11 +253,18 @@ class SyncManager {
         } else if (ent.isFile()) {
           try {
             const st = fs.statSync(full);
+            const mtimeMs = Math.floor(st.mtimeMs);
+            const cached = prevSnap && prevSnap[rel];
+            // Fast path: reuse cached SHA-256 when size & mtimeMs are unchanged (zero redundant disk reads)
+            const sha =
+              cached && cached.size === st.size && cached.mtimeMs === mtimeMs && cached.sha256
+                ? cached.sha256
+                : sha256File(full);
             out[rel] = {
               path: rel,
               size: st.size,
-              mtimeMs: Math.floor(st.mtimeMs),
-              sha256: sha256File(full),
+              mtimeMs,
+              sha256: sha,
             };
           } catch {
             // ignore transient file errors
@@ -249,8 +278,9 @@ class SyncManager {
 
   getStatus() {
     const cfg = this.getConfig();
+    const activeMatches = this.isActiveVaultSynced(cfg, this.getVaultDir());
     return {
-      enabled: cfg.enabled,
+      enabled: activeMatches,
       serverUrl: cfg.serverUrl,
       hasToken: Boolean(cfg.token),
       autoSyncIntervalS: cfg.autoSyncIntervalS,
@@ -307,7 +337,7 @@ class SyncManager {
 
   scheduleDebouncedSync(delayMs = 3000) {
     const cfg = this.getConfig();
-    if (!cfg.enabled || !cfg.serverUrl || !cfg.token) return;
+    if (!this.isActiveVaultSynced(cfg, this.getVaultDir())) return;
     this.state.pendingPush = true;
     if (this._debounceTimer) clearTimeout(this._debounceTimer);
     this._debounceTimer = setTimeout(() => {
@@ -470,7 +500,8 @@ class SyncManager {
 
   async runSync(_reason = 'manual') {
     const cfg = this.getConfig();
-    if (!cfg.enabled || !cfg.serverUrl || !cfg.token) {
+    const vaultDir = this.getVaultDir();
+    if (!this.isActiveVaultSynced(cfg, vaultDir)) {
       return this.getStatus();
     }
     if (this._syncing) {
@@ -482,8 +513,8 @@ class SyncManager {
     this.state.syncing = true;
     this.state.pendingPush = false;
     this.state.lastError = null;
+    this._lastCheckMs = Date.now();
 
-    const vaultDir = this.getVaultDir();
     let uploaded = 0;
     let downloaded = 0;
     let deletedRemote = 0;
@@ -512,8 +543,8 @@ class SyncManager {
         if (!isIgnoredRel(f.path)) remoteMap[f.path] = f;
       }
       const tombstones = manifest.tombstones || {};
-      const localMap = this.scanLocal(vaultDir);
       const prevSnap = this.readSnapshot(vaultDir);
+      const localMap = this.scanLocal(vaultDir, prevSnap);
       const nextSnap = {};
 
       const allPaths = new Set([
@@ -620,9 +651,31 @@ class SyncManager {
         // Case 4: Gone on both sides -> drop from snapshot
       }
 
-      this.writeSnapshot(vaultDir, nextSnap);
+      // Zero SSD writes when nothing actually changed!
+      const prevKeys = Object.keys(prevSnap);
+      const nextKeys = Object.keys(nextSnap);
+      let snapDirty =
+        uploaded > 0 ||
+        downloaded > 0 ||
+        deletedRemote > 0 ||
+        deletedLocal > 0 ||
+        conflicts > 0 ||
+        prevKeys.length !== nextKeys.length;
+      if (!snapDirty) {
+        for (const k of nextKeys) {
+          const a = prevSnap[k];
+          const b = nextSnap[k];
+          if (!a || !b || a.sha256 !== b.sha256 || a.size !== b.size || a.mtimeMs !== b.mtimeMs) {
+            snapDirty = true;
+            break;
+          }
+        }
+      }
+      if (snapDirty) {
+        this.writeSnapshot(vaultDir, nextSnap);
+      }
       this.state.lastSyncAt = new Date().toISOString();
-      this.state.fileCount = Object.keys(nextSnap).length;
+      this.state.fileCount = nextKeys.length;
       this.state.conflicts = conflicts;
       this.state.lastSummary = { uploaded, downloaded, deletedRemote, deletedLocal, conflicts };
 

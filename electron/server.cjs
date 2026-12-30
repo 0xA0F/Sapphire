@@ -174,6 +174,7 @@ function createNotebookServer(dbOrController, distDir) {
       ? dbOrController
       : { getDb: () => dbOrController };
   const syncManager = storageController.syncManager || null;
+  const blogManager = storageController.blogManager || null;
   const triggerSync = (delayMs = 3000) => {
     if (syncManager && typeof syncManager.scheduleDebouncedSync === 'function') {
       syncManager.scheduleDebouncedSync(delayMs);
@@ -267,6 +268,62 @@ function createNotebookServer(dbOrController, distDir) {
         if (!syncManager) return sendJson(res, 501, { error: '当前运行模式不支持云同步' });
         const status = await syncManager.runSync('manual');
         return sendJson(res, 200, status);
+      }
+
+      // ===== WordPress Blog Mode =====
+      if (pathname === '/api/blog/config') {
+        if (!blogManager) return sendJson(res, 501, { error: '当前运行模式不支持博客连接' });
+        if (req.method === 'GET') return sendJson(res, 200, blogManager.getPublicConfig());
+        if (req.method === 'PUT' || req.method === 'POST') {
+          const body = await readJsonBody(req);
+          return sendJson(res, 200, blogManager.saveConfig(body));
+        }
+      }
+      if (pathname === '/api/blog/test' && req.method === 'POST') {
+        if (!blogManager) return sendJson(res, 501, { error: '当前运行模式不支持博客连接' });
+        const body = await readJsonBody(req);
+        return sendJson(res, 200, await blogManager.testConnection(body));
+      }
+      if (pathname === '/api/blog/categories' && req.method === 'GET') {
+        if (!blogManager) return sendJson(res, 501, { error: '当前运行模式不支持博客连接' });
+        return sendJson(res, 200, await blogManager.listCategories());
+      }
+      if (pathname === '/api/blog/posts' && req.method === 'GET') {
+        if (!blogManager) return sendJson(res, 501, { error: '当前运行模式不支持博客连接' });
+        const status = url.searchParams.get('status') || 'any';
+        const search = url.searchParams.get('q') || '';
+        return sendJson(res, 200, await blogManager.listPosts({ status, search }));
+      }
+      if (pathname === '/api/blog/posts' && req.method === 'POST') {
+        if (!blogManager) return sendJson(res, 501, { error: '当前运行模式不支持博客连接' });
+        const body = await readJsonBody(req);
+        return sendJson(res, 200, await blogManager.savePost(body));
+      }
+      if (pathname.startsWith('/api/blog/posts/')) {
+        if (!blogManager) return sendJson(res, 501, { error: '当前运行模式不支持博客连接' });
+        const postId = decodeURIComponent(pathname.slice('/api/blog/posts/'.length));
+        if (req.method === 'GET') return sendJson(res, 200, await blogManager.getPost(postId));
+        if (req.method === 'PUT' || req.method === 'PATCH') {
+          const body = await readJsonBody(req);
+          return sendJson(res, 200, await blogManager.savePost({ ...body, id: postId }));
+        }
+        if (req.method === 'DELETE') {
+          return sendJson(res, 200, await blogManager.deletePost(postId));
+        }
+      }
+      if (pathname === '/api/blog/media' && req.method === 'POST') {
+        if (!blogManager) return sendJson(res, 501, { error: '当前运行模式不支持博客连接' });
+        const body = await readJsonBody(req, 30 * 1024 * 1024);
+        const dataUrl = String(body.data || body.base64 || '');
+        const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/s);
+        const mime = match ? match[1] : body.mime || 'image/png';
+        const b64 = match ? match[2] : dataUrl;
+        const buffer = Buffer.from(b64, 'base64');
+        return sendJson(res, 200, await blogManager.uploadMedia({
+          buffer,
+          fileName: body.fileName || 'image.png',
+          mime,
+        }));
       }
 
       // ===== Settings =====

@@ -259,6 +259,34 @@ export interface SyncConfig {
   serverUrl: string;
   token: string;
   autoSyncIntervalS: number;
+  vaultPath?: string;
+}
+
+export interface BlogConfig {
+  configured: boolean;
+  siteUrl: string;
+  siteName: string;
+  username: string;
+  hasPassword: boolean;
+}
+
+export interface BlogCategory {
+  id: number;
+  name: string;
+  count: number;
+}
+
+export interface BlogPost {
+  id: number;
+  title: string;
+  status: 'publish' | 'draft' | 'pending' | 'private' | 'future' | string;
+  date: string;
+  modified: string;
+  link: string;
+  slug: string;
+  excerpt: string;
+  content: string;
+  categories: number[];
 }
 
 export interface SyncStatus {

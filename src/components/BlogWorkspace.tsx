@@ -1,0 +1,607 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEditor, EditorContent } from '@tiptap/react';
+import StarterKit from '@tiptap/starter-kit';
+import Image from '@tiptap/extension-image';
+import Highlight from '@tiptap/extension-highlight';
+import { TextStyle, Color } from '@tiptap/extension-text-style';
+import Placeholder from '@tiptap/extension-placeholder';
+import {
+  Bold,
+  Check,
+  ChevronsUpDown,
+  ExternalLink,
+  Globe,
+  Heading2,
+  Heading3,
+  ImagePlus,
+  Italic,
+  List,
+  ListOrdered,
+  Loader2,
+  Plus,
+  Quote,
+  RefreshCw,
+  Search,
+  Send,
+  Settings,
+  Trash2,
+} from 'lucide-react';
+import type { BlogCategory, BlogConfig, BlogPost, StorageInfo } from '../types';
+import { api, fileToDataUrl } from '../services/api';
+import { modCombo } from '../utils/platform';
+
+interface Props {
+  sidebarWidth: number;
+  blogConfig: BlogConfig;
+  storageInfo: StorageInfo | null;
+  onSwitchToVault: (dirPath?: string) => void;
+  onCreateVault: (name: string) => Promise<void> | void;
+  onOpenSettings: (tab?: 'appearance' | 'storage' | 'sync' | 'blog') => void;
+  onToast: (msg: string) => void;
+}
+
+function baseName(p: string): string {
+  const s = String(p || '').replace(/[\\/]+$/, '');
+  const parts = s.split(/[\\/]/);
+  return parts[parts.length - 1] || s || '笔记库';
+}
+
+function formatShortDate(iso: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+export const BlogWorkspace: React.FC<Props> = ({
+  sidebarWidth,
+  blogConfig,
+  storageInfo,
+  onSwitchToVault,
+  onCreateVault,
+  onOpenSettings,
+  onToast,
+}) => {
+  const [posts, setPosts] = useState<BlogPost[]>([]);
+  const [categories, setCategories] = useState<BlogCategory[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [filterStatus, setFilterStatus] = useState<'any' | 'publish' | 'draft'>('any');
+  const [query, setQuery] = useState('');
+  const [activeId, setActiveId] = useState<number | 'new' | null>(null);
+
+  const [title, setTitle] = useState('');
+  const [selectedCats, setSelectedCats] = useState<number[]>([]);
+  const [status, setStatus] = useState<'draft' | 'publish'>('draft');
+  const [postLink, setPostLink] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [dirty, setDirty] = useState(false);
+
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [newVaultOpen, setNewVaultOpen] = useState(false);
+  const [newVaultName, setNewVaultName] = useState('');
+  const switcherRef = useRef<HTMLDivElement | null>(null);
+  const switcherBtnRef = useRef<HTMLButtonElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const loadingContentRef = useRef(false);
+
+  const editor = useEditor({
+    extensions: [
+      StarterKit.configure({ heading: { levels: [2, 3, 4] } }),
+      Image.configure({ inline: false }),
+      Highlight.configure({ multicolor: true }),
+      TextStyle,
+      Color,
+      Placeholder.configure({ placeholder: '在这里写博客正文，粘贴图片会自动上传到 WordPress 媒体库…' }),
+    ],
+    content: '',
+    onUpdate: () => {
+      if (!loadingContentRef.current) setDirty(true);
+    },
+    editorProps: {
+      attributes: { class: 'note-prosemirror blog-prosemirror' },
+      handlePaste: (_view, event) => {
+        const items = event.clipboardData?.items;
+        if (!items) return false;
+        const imgFiles: File[] = [];
+        for (const item of Array.from(items)) {
+          if (item.type.startsWith('image/')) {
+            const f = item.getAsFile();
+            if (f) imgFiles.push(f);
+          }
+        }
+        if (imgFiles.length === 0) return false;
+        event.preventDefault();
+        void uploadAndInsertImages(imgFiles);
+        return true;
+      },
+    },
+  });
+
+  const uploadAndInsertImages = useCallback(
+    async (files: File[]) => {
+      if (!editor) return;
+      for (const f of files) {
+        try {
+          onToast('正在上传图片到博客…');
+          const dataUrl = await fileToDataUrl(f);
+          const up = await api.uploadBlogMedia(dataUrl, f.name || 'image.png');
+          editor.chain().focus().setImage({ src: up.url, alt: f.name || '' }).run();
+          setDirty(true);
+          onToast('图片已上传并插入');
+        } catch (err: any) {
+          onToast(`图片上传失败：${err?.message || '未知错误'}`);
+        }
+      }
+    },
+    [editor, onToast]
+  );
+
+  const loadPosts = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [pList, cList] = await Promise.all([
+        api.listBlogPosts({ status: 'any' }),
+        api.listBlogCategories().catch(() => [] as BlogCategory[]),
+      ]);
+      setPosts(pList);
+      setCategories(cList);
+    } catch (err: any) {
+      setError(err?.message || '拉取博客文章失败');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadPosts();
+  }, [loadPosts]);
+
+  useEffect(() => {
+    if (!switcherOpen) return;
+    const onDown = (e: MouseEvent) => {
+      const t = e.target as Node;
+      if (switcherRef.current?.contains(t) || switcherBtnRef.current?.contains(t)) return;
+      setSwitcherOpen(false);
+      setNewVaultOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSwitcherOpen(false);
+        setNewVaultOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [switcherOpen]);
+
+  const openPost = useCallback(
+    (p: BlogPost) => {
+      setActiveId(p.id);
+      setTitle(p.title);
+      setStatus(p.status === 'publish' ? 'publish' : 'draft');
+      setSelectedCats(p.categories || []);
+      setPostLink(p.link || '');
+      loadingContentRef.current = true;
+      editor?.commands.setContent(p.content || '');
+      loadingContentRef.current = false;
+      setDirty(false);
+    },
+    [editor]
+  );
+
+  const startNewPost = useCallback(() => {
+    setActiveId('new');
+    setTitle('');
+    setStatus('draft');
+    setSelectedCats([]);
+    setPostLink('');
+    loadingContentRef.current = true;
+    editor?.commands.setContent('');
+    loadingContentRef.current = false;
+    setDirty(false);
+  }, [editor]);
+
+  const handleSave = useCallback(
+    async (targetStatus?: 'draft' | 'publish') => {
+      if (!editor) return;
+      const finalTitle = title.trim() || '未命名文章';
+      const finalStatus = targetStatus ?? status;
+      setSaving(true);
+      try {
+        const html = editor.getHTML();
+        const saved = await api.saveBlogPost({
+          id: activeId && activeId !== 'new' ? activeId : undefined,
+          title: finalTitle,
+          content: html,
+          status: finalStatus,
+          categories: selectedCats,
+        });
+        setActiveId(saved.id);
+        setTitle(saved.title);
+        setStatus(saved.status === 'publish' ? 'publish' : 'draft');
+        setPostLink(saved.link || '');
+        setDirty(false);
+        setPosts((prev) => {
+          const exists = prev.some((p) => p.id === saved.id);
+          if (exists) return prev.map((p) => (p.id === saved.id ? saved : p));
+          return [saved, ...prev];
+        });
+        onToast(
+          finalStatus === 'publish'
+            ? activeId === 'new'
+              ? '已发布到博客'
+              : '已更新博客文章'
+            : '已保存为博客草稿'
+        );
+      } catch (err: any) {
+        onToast(`保存失败：${err?.message || '未知错误'}`);
+      } finally {
+        setSaving(false);
+      }
+    },
+    [activeId, editor, onToast, selectedCats, status, title]
+  );
+
+  const handleDelete = useCallback(async () => {
+    if (!activeId || activeId === 'new') return;
+    if (!window.confirm(`确定将「${title || '此文章'}」移入博客回收站吗？`)) return;
+    try {
+      await api.deleteBlogPost(activeId);
+      setPosts((prev) => prev.filter((p) => p.id !== activeId));
+      setActiveId(null);
+      setTitle('');
+      setPostLink('');
+      loadingContentRef.current = true;
+      editor?.commands.setContent('');
+      loadingContentRef.current = false;
+      setDirty(false);
+      onToast('已移入 WordPress 回收站');
+    } catch (err: any) {
+      onToast(`删除失败：${err?.message || '未知错误'}`);
+    }
+  }, [activeId, editor, onToast, title]);
+
+  const filteredPosts = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return posts.filter((p) => {
+      if (filterStatus === 'publish' && p.status !== 'publish') return false;
+      if (filterStatus === 'draft' && p.status !== 'draft') return false;
+      if (q && !p.title.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [filterStatus, posts, query]);
+
+  const catMap = useMemo(() => {
+    const m = new Map<number, string>();
+    for (const c of categories) m.set(c.id, c.name);
+    return m;
+  }, [categories]);
+
+  const toggleCat = (id: number) => {
+    setSelectedCats((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+    setDirty(true);
+  };
+
+  const recentVaults = storageInfo?.recentDirs || [];
+
+  return (
+    <div className="app-shell wc-expanded">
+      <aside className="sidebar blog-sidebar" style={{ width: sidebarWidth }}>
+        <div className="sidebar-top-row blog-top-row">
+          <div className="blog-sidebar-title">
+            <Globe size={14} />
+            <span>{blogConfig.siteName || '我的博客'}</span>
+          </div>
+          <div className="blog-top-actions">
+            <button
+              type="button"
+              className="sb-icon-btn"
+              title="刷新文章列表"
+              onClick={() => void loadPosts()}
+            >
+              <RefreshCw size={14} className={loading ? 'spin' : ''} />
+            </button>
+            <button
+              type="button"
+              className="sb-icon-btn"
+              title="新建文章"
+              onClick={startNewPost}
+            >
+              <Plus size={15} />
+            </button>
+          </div>
+        </div>
+
+        <div className="blog-filter-bar">
+          <div className="blog-search-wrap">
+            <Search size={13} />
+            <input
+              type="text"
+              placeholder="搜索文章…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </div>
+          <div className="blog-status-pills">
+            {(['any', 'publish', 'draft'] as const).map((st) => (
+              <button
+                key={st}
+                type="button"
+                className={`blog-pill${filterStatus === st ? ' active' : ''}`}
+                onClick={() => setFilterStatus(st)}
+              >
+                {st === 'any' ? '全部' : st === 'publish' ? '已发布' : '草稿'}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="sidebar-scroll blog-post-list">
+          {error && (
+            <div className="blog-empty-hint is-err">
+              <div>{error}</div>
+              <button type="button" className="btn-secondary" onClick={() => onOpenSettings('blog')}>
+                检查博客配置
+              </button>
+            </div>
+          )}
+          {!error && loading && posts.length === 0 && (
+            <div className="blog-empty-hint">
+              <Loader2 size={16} className="spin" />
+              <span>正在拉取文章…</span>
+            </div>
+          )}
+          {!error && !loading && filteredPosts.length === 0 && (
+            <div className="blog-empty-hint">暂无匹配文章</div>
+          )}
+          {filteredPosts.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              className={`blog-post-row${activeId === p.id ? ' active' : ''}`}
+              onClick={() => openPost(p)}
+            >
+              <div className="blog-post-row-title">{p.title || '无标题'}</div>
+              <div className="blog-post-row-meta">
+                <span className={`blog-dot is-${p.status === 'publish' ? 'pub' : 'draft'}`} />
+                <span>{p.status === 'publish' ? '已发布' : '草稿'}</span>
+                <span>· {formatShortDate(p.date)}</span>
+                {p.categories?.[0] && catMap.get(p.categories[0]) && (
+                  <span className="blog-cat-tag">{catMap.get(p.categories[0])}</span>
+                )}
+              </div>
+            </button>
+          ))}
+        </div>
+
+        <div className="sidebar-foot">
+          <button
+            ref={switcherBtnRef}
+            type="button"
+            className="vault-switcher-btn"
+            data-role="vault-switcher-btn"
+            onClick={() => setSwitcherOpen((v) => !v)}
+          >
+            <ChevronsUpDown size={13} className="vault-switcher-ico" />
+            <span className="vault-switcher-name">{blogConfig.siteName || '我的博客'}</span>
+          </button>
+          <div className="sidebar-foot-actions">
+            <button
+              type="button"
+              className="sb-foot-btn"
+              title={`设置 (${modCombo(',')})`}
+              onClick={() => onOpenSettings('blog')}
+            >
+              <Settings size={14} />
+            </button>
+          </div>
+
+          {switcherOpen && (
+            <div ref={switcherRef} className="vault-switcher-menu" data-role="vault-switcher-menu">
+              {recentVaults.map((v) => (
+                <button
+                  key={v.path}
+                  type="button"
+                  className="vault-sw-item"
+                  onClick={() => {
+                    setSwitcherOpen(false);
+                    onSwitchToVault(v.path);
+                  }}
+                >
+                  <span className="vault-sw-check" />
+                  <span className="vault-sw-label" title={v.path}>{baseName(v.path)}</span>
+                </button>
+              ))}
+              <button
+                type="button"
+                className="vault-sw-item is-active"
+                onClick={() => setSwitcherOpen(false)}
+              >
+                <span className="vault-sw-check"><Check size={13} /></span>
+                <Globe size={13} className="vault-sw-globe" />
+                <span className="vault-sw-label">{blogConfig.siteName || '我的博客'}</span>
+                <span className="vault-sw-tag">博客</span>
+              </button>
+              <div className="vault-sw-sep" />
+              {newVaultOpen ? (
+                <form
+                  className="vault-sw-new-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const nm = newVaultName.trim();
+                    if (!nm) return;
+                    setSwitcherOpen(false);
+                    setNewVaultOpen(false);
+                    setNewVaultName('');
+                    void onCreateVault(nm);
+                  }}
+                >
+                  <input
+                    autoFocus
+                    type="text"
+                    className="text-input vault-sw-new-input"
+                    placeholder="例如：学做菜"
+                    value={newVaultName}
+                    onChange={(e) => setNewVaultName(e.target.value)}
+                  />
+                  <button type="submit" className="btn-primary vault-sw-new-ok">创建</button>
+                </form>
+              ) : (
+                <button
+                  type="button"
+                  className="vault-sw-item"
+                  onClick={() => setNewVaultOpen(true)}
+                >
+                  <span className="vault-sw-check"><Plus size={13} /></span>
+                  <span className="vault-sw-label">新建笔记本…</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="vault-sw-item"
+                onClick={() => {
+                  setSwitcherOpen(false);
+                  onOpenSettings('storage');
+                }}
+              >
+                <span className="vault-sw-check" />
+                <span className="vault-sw-label">管理笔记本…</span>
+              </button>
+            </div>
+          )}
+        </div>
+      </aside>
+
+      <main className="main-area blog-main">
+        {!activeId ? (
+          <div className="blog-welcome">
+            <Globe size={32} />
+            <h2>{blogConfig.siteName || '我的博客'}</h2>
+            <p>选择左侧一篇文章进行编辑，或点击新建直接写博客并发布到 WordPress。</p>
+            <button type="button" className="btn-primary" onClick={startNewPost}>
+              <Plus size={14} />
+              新建文章
+            </button>
+          </div>
+        ) : (
+          <div className="blog-editor-shell">
+            <div className="blog-toolbar">
+              <div className="blog-fmt-group">
+                <button type="button" title="二级标题" className={editor?.isActive('heading', { level: 2 }) ? 'active' : ''} onClick={() => editor?.chain().focus().toggleHeading({ level: 2 }).run()}><Heading2 size={15} /></button>
+                <button type="button" title="三级标题" className={editor?.isActive('heading', { level: 3 }) ? 'active' : ''} onClick={() => editor?.chain().focus().toggleHeading({ level: 3 }).run()}><Heading3 size={15} /></button>
+                <button type="button" title="加粗" className={editor?.isActive('bold') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleBold().run()}><Bold size={15} /></button>
+                <button type="button" title="斜体" className={editor?.isActive('italic') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleItalic().run()}><Italic size={15} /></button>
+                <button type="button" title="无序列表" className={editor?.isActive('bulletList') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleBulletList().run()}><List size={15} /></button>
+                <button type="button" title="有序列表" className={editor?.isActive('orderedList') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleOrderedList().run()}><ListOrdered size={15} /></button>
+                <button type="button" title="引用" className={editor?.isActive('blockquote') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleBlockquote().run()}><Quote size={15} /></button>
+                <button type="button" title="上传图片到博客" onClick={() => fileInputRef.current?.click()}><ImagePlus size={15} /></button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  hidden
+                  onChange={(e) => {
+                    const files = e.target.files ? Array.from(e.target.files) : [];
+                    if (files.length) void uploadAndInsertImages(files);
+                    e.target.value = '';
+                  }}
+                />
+              </div>
+
+              <div className="blog-action-group">
+                {postLink && window.desktopBridge?.openExternalUrl && (
+                  <button
+                    type="button"
+                    className="btn-secondary blog-act-btn"
+                    title="在浏览器打开文章"
+                    onClick={() => void window.desktopBridge!.openExternalUrl(postLink)}
+                  >
+                    <ExternalLink size={13} />
+                    查看
+                  </button>
+                )}
+                {activeId !== 'new' && (
+                  <button
+                    type="button"
+                    className="btn-secondary blog-act-btn is-danger-ico"
+                    title="移入 WordPress 回收站"
+                    onClick={() => void handleDelete()}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn-secondary blog-act-btn"
+                  disabled={saving}
+                  onClick={() => void handleSave('draft')}
+                >
+                  存为草稿
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary blog-act-btn"
+                  disabled={saving}
+                  onClick={() => void handleSave('publish')}
+                >
+                  {saving ? <Loader2 size={13} className="spin" /> : <Send size={13} />}
+                  <span>{status === 'publish' && activeId !== 'new' ? '更新发布' : '发布文章'}</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="blog-editor-scroll">
+              <div className="blog-editor-inner">
+                <input
+                  type="text"
+                  className="doc-title-input blog-title-input"
+                  placeholder="文章标题"
+                  value={title}
+                  onChange={(e) => {
+                    setTitle(e.target.value);
+                    setDirty(true);
+                  }}
+                />
+                {categories.length > 0 && (
+                  <div className="blog-cats-row">
+                    {categories.map((c) => (
+                      <button
+                        key={c.id}
+                        type="button"
+                        className={`blog-cat-chip${selectedCats.includes(c.id) ? ' active' : ''}`}
+                        onClick={() => toggleCat(c.id)}
+                      >
+                        {c.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <EditorContent editor={editor} />
+              </div>
+            </div>
+
+            <div className="editor-footer">
+              <div className="footer-left">
+                <span className="footer-sync-pill is-ok">
+                  <span className={`footer-sync-dot${status === 'publish' ? '' : ' is-draft-dot'}`} />
+                  <span>{activeId === 'new' ? '新建文章' : status === 'publish' ? `已发布 · #${activeId}` : `草稿 · #${activeId}`}</span>
+                </span>
+              </div>
+              <div className="footer-right">
+                <span className="save-badge">{dirty ? '有未保存修改' : '与博客同步'}</span>
+              </div>
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+};

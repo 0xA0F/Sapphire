@@ -9,6 +9,7 @@ import {
   EyeOff,
   FolderOpen,
   FolderSync,
+  Globe,
   HardDrive,
   Keyboard,
   Loader2,
@@ -23,6 +24,7 @@ import {
 } from 'lucide-react';
 import type {
   AiConfig,
+  BlogConfig,
   ImageSizePreset,
   StorageChangeResult,
   StorageInfo,
@@ -42,7 +44,7 @@ import { isMac, MOD_KEY, SHIFT_KEY, modCombo } from '../utils/platform';
 import { renderEmphasisText } from './HighlightText';
 import { SapphireLogo } from './SapphireLogo';
 
-export type SettingsTab = 'appearance' | 'ai' | 'storage' | 'sync' | 'shortcuts';
+export type SettingsTab = 'appearance' | 'ai' | 'storage' | 'sync' | 'blog' | 'shortcuts';
 
 interface Props {
   initialTab: SettingsTab;
@@ -62,6 +64,7 @@ interface Props {
   onOpenInBrowser?: (url: string) => void;
   onToast: (msg: string) => void;
   onSyncStatusChange?: (status: SyncStatus) => void;
+  onBlogConfigChange?: (cfg: BlogConfig) => void;
   onClose: () => void;
 }
 
@@ -123,6 +126,7 @@ export const SettingsModal: React.FC<Props> = ({
   onOpenInBrowser,
   onToast,
   onSyncStatusChange,
+  onBlogConfigChange,
   onClose,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
@@ -148,6 +152,14 @@ export const SettingsModal: React.FC<Props> = ({
   const [syncTesting, setSyncTesting] = useState(false);
   const [syncRunning, setSyncRunning] = useState(false);
   const [syncTestMsg, setSyncTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [blogSiteUrl, setBlogSiteUrl] = useState('');
+  const [blogSiteName, setBlogSiteName] = useState('');
+  const [blogUser, setBlogUser] = useState('');
+  const [blogPass, setBlogPass] = useState('');
+  const [showBlogPass, setShowBlogPass] = useState(false);
+  const [blogHasPass, setBlogHasPass] = useState(false);
+  const [blogTesting, setBlogTesting] = useState(false);
+  const [blogMsg, setBlogMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
     setActiveTab(initialTab);
@@ -169,6 +181,24 @@ export const SettingsModal: React.FC<Props> = ({
       mounted = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (activeTab !== 'blog') return;
+    let mounted = true;
+    void api.getBlogConfig()
+      .then((cfg) => {
+        if (!mounted) return;
+        setBlogSiteUrl(cfg.siteUrl);
+        setBlogSiteName(cfg.siteName);
+        setBlogUser(cfg.username);
+        setBlogHasPass(cfg.hasPassword);
+        setBlogPass('');
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, [activeTab]);
 
   useEffect(() => {
     if (activeTab !== 'sync') return;
@@ -325,6 +355,15 @@ export const SettingsModal: React.FC<Props> = ({
             >
               <Cloud size={15} />
               <span>云同步</span>
+            </button>
+            <button
+              type="button"
+              className={`settings-nav-btn${activeTab === 'blog' ? ' active' : ''}`}
+              data-settings-tab="blog"
+              onClick={() => setActiveTab('blog')}
+            >
+              <Globe size={15} />
+              <span>博客连接</span>
             </button>
             <button
               type="button"
@@ -1111,7 +1150,7 @@ export const SettingsModal: React.FC<Props> = ({
                           void handleSaveSync(next);
                         }}
                       />
-                      <span>开启自动双向同步（打开 App / 保存后 3 秒 / 每 {syncCfg.autoSyncIntervalS} 秒检查）</span>
+                      <span>开启自动双向同步（打开 / 切回窗口 / 保存后 3 秒 / 闲置每 {Math.round(syncCfg.autoSyncIntervalS / 60)} 分钟轻检，无变化零写盘）</span>
                     </label>
 
                     <div className="settings-field">
@@ -1215,6 +1254,135 @@ export const SettingsModal: React.FC<Props> = ({
                           如果两台电脑同时改了同一篇笔记，App 会自动把本地修改另存为「sync-conflict」副本并拉取云端版本，不会静默覆盖你的文字；云端删除的文件也会保留 30 天安全备份。
                         </span>
                       </div>
+                    </div>
+                  </section>
+                </>
+              );
+            })()}
+
+            {activeTab === 'blog' && (() => {
+              const handleSaveBlog = async () => {
+                setBlogMsg(null);
+                try {
+                  const payload: { siteUrl: string; siteName?: string; username: string; appPassword?: string } = {
+                    siteUrl: blogSiteUrl,
+                    siteName: blogSiteName || undefined,
+                    username: blogUser,
+                  };
+                  if (blogPass.trim()) payload.appPassword = blogPass.trim();
+                  const saved = await api.saveBlogConfig(payload);
+                  setBlogHasPass(saved.hasPassword);
+                  setBlogSiteName(saved.siteName);
+                  setBlogPass('');
+                  onBlogConfigChange?.(saved);
+                  onToast('已保存博客连接配置');
+                  setBlogMsg({ ok: true, text: '已保存配置（以后更换 .com 域名直接改这里即可）' });
+                } catch (err: any) {
+                  setBlogMsg({ ok: false, text: err?.message || '保存失败' });
+                }
+              };
+              const handleTestBlog = async () => {
+                setBlogTesting(true);
+                setBlogMsg(null);
+                try {
+                  const res = await api.testBlogConnection({
+                    siteUrl: blogSiteUrl,
+                    username: blogUser,
+                    appPassword: blogPass.trim() || undefined,
+                  });
+                  setBlogSiteName(res.siteName);
+                  const latest = await api.getBlogConfig();
+                  setBlogHasPass(latest.hasPassword);
+                  onBlogConfigChange?.(latest);
+                  setBlogMsg({ ok: true, text: `连接成功 · ${res.siteName}（${res.user} · ${res.latencyMs} ms）` });
+                } catch (err: any) {
+                  setBlogMsg({ ok: false, text: err?.message || '连接失败' });
+                } finally {
+                  setBlogTesting(false);
+                }
+              };
+              return (
+                <>
+                  <section className="settings-section">
+                    <div className="settings-section-title">WordPress 博客连接</div>
+                    <div className="settings-field">
+                      <label className="settings-field-label">博客地址</label>
+                      <input
+                        type="text"
+                        className="text-input"
+                        placeholder="https://example.com"
+                        value={blogSiteUrl}
+                        onChange={(e) => setBlogSiteUrl(e.target.value)}
+                      />
+                    </div>
+                    <div className="settings-field">
+                      <label className="settings-field-label">显示名称</label>
+                      <input
+                        type="text"
+                        className="text-input"
+                        placeholder="例如：观价录"
+                        value={blogSiteName}
+                        onChange={(e) => setBlogSiteName(e.target.value)}
+                      />
+                    </div>
+                    <div className="settings-field">
+                      <label className="settings-field-label">WordPress 用户名</label>
+                      <input
+                        type="text"
+                        className="text-input"
+                        placeholder="admin / tao"
+                        value={blogUser}
+                        onChange={(e) => setBlogUser(e.target.value)}
+                      />
+                    </div>
+                    <div className="settings-field">
+                      <label className="settings-field-label">
+                        应用程序密码{blogHasPass ? '（已保存，留空则保持不变）' : ''}
+                      </label>
+                      <div className="ai-key-row">
+                        <input
+                          type={showBlogPass ? 'text' : 'password'}
+                          className="text-input"
+                          placeholder={blogHasPass ? '••••••••••••••••' : '在 WordPress 后台「个人资料」生成'}
+                          value={blogPass}
+                          onChange={(e) => setBlogPass(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={() => setShowBlogPass((v) => !v)}
+                        >
+                          {showBlogPass ? <EyeOff size={14} /> : <Eye size={14} />}
+                        </button>
+                      </div>
+                    </div>
+                    <div className="settings-btn-row">
+                      <button type="button" className="btn-primary" onClick={() => void handleSaveBlog()}>
+                        <Check size={14} />
+                        保存配置
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        disabled={blogTesting || !blogSiteUrl || !blogUser}
+                        onClick={() => void handleTestBlog()}
+                      >
+                        {blogTesting ? <Loader2 size={14} className="spin" /> : <Globe size={14} />}
+                        测试连接
+                      </button>
+                    </div>
+                    {blogMsg && (
+                      <div className={`ai-test-status${blogMsg.ok ? ' is-ok' : ' is-err'}`}>
+                        {blogMsg.text}
+                      </div>
+                    )}
+                  </section>
+                  <section className="settings-section">
+                    <div className="settings-info-item">
+                      <strong>切换方式</strong>
+                      <span>
+                        配置完成后，直接点击左下角笔记本名称，在菜单里即可一键切换到博客模式，编辑草稿或直接发布新文章；密码仅保存在本机应用目录。
+                      </span>
                     </div>
                   </section>
                 </>

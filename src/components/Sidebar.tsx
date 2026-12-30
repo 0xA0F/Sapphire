@@ -12,11 +12,13 @@ import {
   FolderInput,
   FolderPlus,
   FolderTree,
+  Globe,
   MoreHorizontal,
   PenTool,
   PanelLeft,
   Pencil,
   Pin,
+  Plus,
   Recycle,
   RefreshCw,
   RotateCcw,
@@ -30,7 +32,7 @@ import {
   X,
   Check,
 } from 'lucide-react';
-import type { Folder, NoteSummary, SyncStatus } from '../types';
+import type { BlogConfig, Folder, NoteSummary, StorageInfo, SyncStatus } from '../types';
 import type { SettingsTab } from './SettingsModal';
 import { api } from '../services/api';
 import { renderEmphasisText } from './HighlightText';
@@ -44,6 +46,8 @@ interface Props {
   notes: NoteSummary[];
   trashCount: number;
   syncStatus?: SyncStatus | null;
+  storageInfo?: StorageInfo | null;
+  blogConfig?: BlogConfig | null;
   activeNoteId: string | null;
   searchQuery: string;
   activeTab: SidebarTab;
@@ -77,6 +81,9 @@ interface Props {
   onEmptyTrash: () => void;
   onOpenSettings: (tab?: SettingsTab) => void;
   onSyncStatusChange?: (status: SyncStatus) => void;
+  onSwitchVault?: (dirPath: string) => void;
+  onCreateVault?: (name: string) => Promise<void> | void;
+  onEnterBlogMode?: () => void;
 }
 
 type InlineFolderEdit =
@@ -149,6 +156,8 @@ export const Sidebar: React.FC<Props> = ({
   notes,
   trashCount,
   syncStatus,
+  storageInfo,
+  blogConfig,
   activeNoteId,
   searchQuery,
   activeTab,
@@ -182,6 +191,9 @@ export const Sidebar: React.FC<Props> = ({
   onEmptyTrash,
   onOpenSettings,
   onSyncStatusChange,
+  onSwitchVault,
+  onCreateVault,
+  onEnterBlogMode,
 }) => {
   const [inlineEdit, setInlineEdit] = useState<InlineFolderEdit | null>(null);
   const [inlineNoteEdit, setInlineNoteEdit] = useState<InlineNoteEdit | null>(null);
@@ -191,6 +203,33 @@ export const Sidebar: React.FC<Props> = ({
   const [nowTick, setNowTick] = useState(() => Date.now());
   const syncPopoverRef = useRef<HTMLDivElement | null>(null);
   const syncBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [vaultMenuOpen, setVaultMenuOpen] = useState(false);
+  const [newVaultOpen, setNewVaultOpen] = useState(false);
+  const [newVaultName, setNewVaultName] = useState('');
+  const vaultMenuRef = useRef<HTMLDivElement | null>(null);
+  const vaultBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!vaultMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (vaultMenuRef.current?.contains(target) || vaultBtnRef.current?.contains(target)) return;
+      setVaultMenuOpen(false);
+      setNewVaultOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setVaultMenuOpen(false);
+        setNewVaultOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [vaultMenuOpen]);
 
   useEffect(() => {
     if (!syncPopoverOpen) return;
@@ -1330,7 +1369,27 @@ export const Sidebar: React.FC<Props> = ({
       </div>
 
       <div className="sidebar-foot">
-        <span className="sidebar-foot-brand">蓝宝石</span>
+        <button
+          ref={vaultBtnRef}
+          type="button"
+          className="vault-switcher-btn"
+          data-role="vault-switcher-btn"
+          title={storageInfo?.dataDir || '切换笔记本'}
+          onClick={() => {
+            setSyncPopoverOpen(false);
+            setVaultMenuOpen((v) => !v);
+          }}
+        >
+          <ChevronsUpDown size={13} className="vault-switcher-ico" />
+          <span className="vault-switcher-name">
+            {(() => {
+              const p = String(storageInfo?.dataDir || '').replace(/[\\/]+$/, '');
+              if (!p) return '笔记库';
+              const parts = p.split(/[\\/]/);
+              return parts[parts.length - 1] || p;
+            })()}
+          </span>
+        </button>
         <div className="sidebar-foot-actions">
           <button
             ref={syncBtnRef}
@@ -1346,7 +1405,10 @@ export const Sidebar: React.FC<Props> = ({
                     ? `云端已连接${typeof syncStatus.latencyMs === 'number' ? ` · ${syncStatus.latencyMs} ms` : ''}`
                     : '云同步未开启'
             }
-            onClick={() => setSyncPopoverOpen((v) => !v)}
+            onClick={() => {
+              setVaultMenuOpen(false);
+              setSyncPopoverOpen((v) => !v);
+            }}
           >
             <Cloud size={14} className={syncStatus?.syncing || syncBusy ? 'sync-pulse' : ''} />
             {syncStatus?.enabled && (
@@ -1376,6 +1438,114 @@ export const Sidebar: React.FC<Props> = ({
             <Settings size={14} />
           </button>
         </div>
+
+        {vaultMenuOpen && (() => {
+          const curDir = storageInfo?.dataDir || '';
+          const recents = storageInfo?.recentDirs || [];
+          const folderLabel = (p: string) => {
+            const parts = String(p || '').replace(/[\\/]+$/, '').split(/[\\/]/);
+            return parts[parts.length - 1] || p;
+          };
+          return (
+            <div ref={vaultMenuRef} className="vault-switcher-menu" data-role="vault-switcher-menu">
+              {recents.length > 0 ? (
+                recents.map((item) => (
+                  <button
+                    key={item.path}
+                    type="button"
+                    className={`vault-sw-item${item.isCurrent ? ' is-active' : ''}`}
+                    disabled={!item.exists && !item.isCurrent}
+                    onClick={() => {
+                      setVaultMenuOpen(false);
+                      if (!item.isCurrent) onSwitchVault?.(item.path);
+                    }}
+                  >
+                    <span className="vault-sw-check">
+                      {item.isCurrent && <Check size={13} />}
+                    </span>
+                    <span className="vault-sw-label" title={item.path}>
+                      {folderLabel(item.path)}
+                    </span>
+                  </button>
+                ))
+              ) : (
+                <button
+                  type="button"
+                  className="vault-sw-item is-active"
+                  onClick={() => setVaultMenuOpen(false)}
+                >
+                  <span className="vault-sw-check"><Check size={13} /></span>
+                  <span className="vault-sw-label">{folderLabel(curDir) || '笔记库'}</span>
+                </button>
+              )}
+
+              {blogConfig?.configured && (
+                <button
+                  type="button"
+                  className="vault-sw-item"
+                  data-role="switch-to-blog-btn"
+                  onClick={() => {
+                    setVaultMenuOpen(false);
+                    onEnterBlogMode?.();
+                  }}
+                >
+                  <span className="vault-sw-check" />
+                  <Globe size={13} className="vault-sw-globe" />
+                  <span className="vault-sw-label">{blogConfig.siteName || '我的博客'}</span>
+                  <span className="vault-sw-tag">博客</span>
+                </button>
+              )}
+
+              <div className="vault-sw-sep" />
+
+              {newVaultOpen ? (
+                <form
+                  className="vault-sw-new-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const nm = newVaultName.trim();
+                    if (!nm) return;
+                    setVaultMenuOpen(false);
+                    setNewVaultOpen(false);
+                    setNewVaultName('');
+                    void onCreateVault?.(nm);
+                  }}
+                >
+                  <input
+                    autoFocus
+                    type="text"
+                    className="text-input vault-sw-new-input"
+                    placeholder="例如：学做菜"
+                    value={newVaultName}
+                    onChange={(e) => setNewVaultName(e.target.value)}
+                  />
+                  <button type="submit" className="btn-primary vault-sw-new-ok">创建</button>
+                </form>
+              ) : (
+                <button
+                  type="button"
+                  className="vault-sw-item"
+                  data-role="new-vault-btn"
+                  onClick={() => setNewVaultOpen(true)}
+                >
+                  <span className="vault-sw-check"><Plus size={13} /></span>
+                  <span className="vault-sw-label">新建笔记本…</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="vault-sw-item"
+                onClick={() => {
+                  setVaultMenuOpen(false);
+                  onOpenSettings('storage');
+                }}
+              >
+                <span className="vault-sw-check" />
+                <span className="vault-sw-label">管理储存库…</span>
+              </button>
+            </div>
+          );
+        })()}
 
         {syncPopoverOpen && (() => {
           const enabled = Boolean(syncStatus?.enabled);

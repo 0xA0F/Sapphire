@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { FileCode2, FilePlus2, PenTool, FileText, X, ExternalLink } from 'lucide-react';
 import type {
   AppSettings,
+  BlogConfig,
   BrushModalRequest,
   Folder,
   ImageSizePreset,
@@ -10,6 +11,7 @@ import type {
   NoteSummary,
   OpenMdResult,
   StorageChangeResult,
+  StorageInfo,
   SyncStatus,
   TabItem,
   ThemeId,
@@ -39,6 +41,7 @@ import { ImageLightbox } from './components/ImageLightbox';
 import { ConfirmModal, FolderMoveModal } from './components/FolderMoveModal';
 import { renderEmphasisText } from './components/HighlightText';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
+import { BlogWorkspace } from './components/BlogWorkspace';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { SapphireLogo } from './components/SapphireLogo';
 
@@ -82,6 +85,9 @@ export const App: React.FC = () => {
   const [trashCount, setTrashCount] = useState(0);
   const [totalNoteCount, setTotalNoteCount] = useState(0);
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
+  const [storageInfo, setStorageInfo] = useState<StorageInfo | null>(null);
+  const [blogConfig, setBlogConfig] = useState<BlogConfig | null>(null);
+  const [workspaceMode, setWorkspaceMode] = useState<'vault' | 'blog'>('vault');
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
   const [noteCache, setNoteCache] = useState<Map<string, Note>>(new Map());
   const [tabs, setTabs] = useState<TabItem[]>([]);
@@ -1105,7 +1111,12 @@ export const App: React.FC = () => {
         })
         .catch(() => {});
     };
+    const refreshMeta = () => {
+      void api.getStorage().then((info) => { if (mounted) setStorageInfo(info); }).catch(() => {});
+      void api.getBlogConfig().then((cfg) => { if (mounted) setBlogConfig(cfg); }).catch(() => {});
+    };
     poll();
+    refreshMeta();
     const timer = window.setInterval(poll, 10000);
     const offSync = window.desktopBridge?.onSyncUpdated?.(() => {
       void fetchTree();
@@ -1117,6 +1128,35 @@ export const App: React.FC = () => {
       if (offSync) offSync();
     };
   }, [fetchTree]);
+
+  const handleSwitchVaultDirect = useCallback(async (dirPath: string) => {
+    try {
+      const res = await api.switchStorage(dirPath);
+      setStorageInfo(res.storage);
+      setWorkspaceMode('vault');
+      await handleStorageChanged(res);
+    } catch (err: any) {
+      showToast(`切换笔记本失败：${err?.message || '未知错误'}`);
+    }
+  }, [handleStorageChanged, showToast]);
+
+  const handleCreateVaultDirect = useCallback(async (rawName: string) => {
+    const clean = rawName.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
+    if (!clean) return;
+    const baseDir = storageInfo?.dataDir || '';
+    const parent = baseDir ? baseDir.replace(/[\\/][^\\/]+[\\/]*$/, '') : '';
+    const sep = baseDir.includes('\\') ? '\\' : '/';
+    const targetDir = parent ? `${parent}${sep}${clean}` : clean;
+    try {
+      const res = await api.switchStorage(targetDir);
+      setStorageInfo(res.storage);
+      setWorkspaceMode('vault');
+      await handleStorageChanged(res);
+      showToast(`已创建并打开笔记本「${clean}」`);
+    } catch (err: any) {
+      showToast(`创建笔记本失败：${err?.message || '未知错误'}`);
+    }
+  }, [handleStorageChanged, showToast, storageInfo]);
 
   const handleToggleFolderCollapse = (folderId: string) => {
     const exists = settings.collapsedFolders.includes(folderId);
@@ -1525,6 +1565,64 @@ export const App: React.FC = () => {
           ? notes.filter((n) => !n.deleted_at && n.important)
           : notes.filter((n) => !n.deleted_at);
 
+  if (workspaceMode === 'blog' && blogConfig?.configured) {
+    return (
+      <>
+        <BlogWorkspace
+          sidebarWidth={settings.sidebarWidth}
+          blogConfig={blogConfig}
+          storageInfo={storageInfo}
+          onSwitchToVault={(dirPath) => {
+            if (dirPath && dirPath !== storageInfo?.dataDir) {
+              void handleSwitchVaultDirect(dirPath);
+            } else {
+              setWorkspaceMode('vault');
+            }
+          }}
+          onCreateVault={handleCreateVaultDirect}
+          onOpenSettings={(tab = 'blog') => setSettingsTab(tab)}
+          onToast={showToast}
+        />
+        {settingsTab && (
+          <SettingsModal
+            initialTab={settingsTab}
+            themeId={activeThemeId}
+            zoom={settings.zoom}
+            imageSize={settings.imageSize}
+            aiConfig={normalizeAiConfig(settings.ai)}
+            noteCount={totalNoteCount}
+            folderCount={folders.length}
+            trashCount={trashCount}
+            onSelectTheme={handleSelectTheme}
+            onZoomChange={(z) => updateSettings({ zoom: z })}
+            onImageSizeChange={(sz: ImageSizePreset) => updateSettings({ imageSize: sz })}
+            onSaveAiConfig={(ai) => updateSettings({ ai })}
+            onStorageChanged={async (res) => {
+              setStorageInfo(res.storage);
+              setWorkspaceMode('vault');
+              await handleStorageChanged(res);
+            }}
+            onShowDataFolder={
+              window.desktopBridge?.showDataFolder
+                ? () => void window.desktopBridge!.showDataFolder()
+                : undefined
+            }
+            onOpenInBrowser={
+              window.desktopBridge?.openExternalUrl
+                ? (url) => void window.desktopBridge!.openExternalUrl(url)
+                : undefined
+            }
+            onToast={showToast}
+            onSyncStatusChange={setSyncStatus}
+            onBlogConfigChange={setBlogConfig}
+            onClose={() => setSettingsTab(null)}
+          />
+        )}
+        {toast && <div className="toast">{toast}</div>}
+      </>
+    );
+  }
+
   return (
     <div
       className={`app-shell wc-${windowClass}`}
@@ -1542,6 +1640,8 @@ export const App: React.FC = () => {
             notes={visibleNotes}
             trashCount={trashCount}
             syncStatus={syncStatus}
+            storageInfo={storageInfo}
+            blogConfig={blogConfig}
             activeNoteId={activeTab?.kind === 'note' ? activeTab.noteId : null}
             searchQuery={searchQuery}
             activeTab={sidebarTab}
@@ -1575,6 +1675,9 @@ export const App: React.FC = () => {
             onEmptyTrash={() => void handleEmptyTrash()}
             onOpenSettings={(tab = 'appearance') => setSettingsTab(tab)}
             onSyncStatusChange={setSyncStatus}
+            onSwitchVault={(dirPath) => void handleSwitchVaultDirect(dirPath)}
+            onCreateVault={handleCreateVaultDirect}
+            onEnterBlogMode={() => setWorkspaceMode('blog')}
           />
           {showSidebarExpanded && (
             <div
@@ -1909,7 +2012,10 @@ export const App: React.FC = () => {
           onZoomChange={(z) => updateSettings({ zoom: z })}
           onImageSizeChange={(sz: ImageSizePreset) => updateSettings({ imageSize: sz })}
           onSaveAiConfig={(ai) => updateSettings({ ai })}
-          onStorageChanged={handleStorageChanged}
+          onStorageChanged={async (res) => {
+            setStorageInfo(res.storage);
+            await handleStorageChanged(res);
+          }}
           onShowDataFolder={
             window.desktopBridge?.showDataFolder
               ? () => void window.desktopBridge!.showDataFolder()
@@ -1922,6 +2028,7 @@ export const App: React.FC = () => {
           }
           onToast={showToast}
           onSyncStatusChange={setSyncStatus}
+          onBlogConfigChange={setBlogConfig}
           onClose={() => setSettingsTab(null)}
         />
       )}

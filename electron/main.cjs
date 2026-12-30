@@ -6,11 +6,13 @@ const { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, screen, shell } 
 const { VaultStore, ALLOWED_IMAGE_EXT, MIME_MAP } = require('./vault.cjs');
 const { createNotebookServer, listenWithFallback } = require('./server.cjs');
 const { SyncManager } = require('./sync.cjs');
+const { BlogManager } = require('./blog.cjs');
 
 let mainWindow = null;
 let server = null;
 let notebookDb = null;
 let syncManager = null;
+let blogManager = null;
 let activePort = 8899;
 
 function getDefaultDataDir() {
@@ -422,6 +424,7 @@ function buildStorageController() {
   return {
     getDb: () => notebookDb,
     syncManager,
+    blogManager,
     getStorageInfo,
     migrateDataDir,
     switchDataDir,
@@ -1112,6 +1115,10 @@ async function createWindow() {
     return { action: 'deny' };
   });
 
+  mainWindow.on('focus', () => {
+    if (syncManager) syncManager.syncOnFocus();
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
@@ -1220,6 +1227,7 @@ if (!gotSingleInstanceLock) {
     }
     setupMacMenu();
     notebookDb = new VaultStore(getDataDir());
+    blogManager = new BlogManager({ userDataDir: app.getPath('userData') });
     syncManager = new SyncManager({
       userDataDir: app.getPath('userData'),
       getVaultDir: () => (notebookDb ? notebookDb.dataDir : getDataDir()),

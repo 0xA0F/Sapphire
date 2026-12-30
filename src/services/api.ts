@@ -1,5 +1,8 @@
 import type {
   AppSettings,
+  BlogCategory,
+  BlogConfig,
+  BlogPost,
   BrushElement,
   BoardMode,
   DrawingRecord,
@@ -71,6 +74,47 @@ export const api = {
     }),
   runSyncNow: () =>
     request<SyncStatus>('/api/sync/run', { method: 'POST' }),
+
+  // WordPress Blog Mode
+  getBlogConfig: () => request<BlogConfig>('/api/blog/config'),
+  saveBlogConfig: (partial: { siteUrl?: string; siteName?: string; username?: string; appPassword?: string }) =>
+    request<BlogConfig>('/api/blog/config', {
+      method: 'PUT',
+      body: JSON.stringify(partial),
+    }),
+  testBlogConnection: (payload: { siteUrl?: string; username?: string; appPassword?: string }) =>
+    request<{ ok: boolean; siteName: string; user: string; latencyMs: number }>('/api/blog/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listBlogCategories: () => request<BlogCategory[]>('/api/blog/categories'),
+  listBlogPosts: (params?: { status?: string; q?: string }) => {
+    const sp = new URLSearchParams();
+    if (params?.status) sp.set('status', params.status);
+    if (params?.q) sp.set('q', params.q);
+    const qs = sp.toString();
+    return request<BlogPost[]>(`/api/blog/posts${qs ? `?${qs}` : ''}`);
+  },
+  getBlogPost: (postId: number) => request<BlogPost>(`/api/blog/posts/${postId}`),
+  saveBlogPost: (payload: {
+    id?: number;
+    title: string;
+    content: string;
+    status: 'publish' | 'draft';
+    categories?: number[];
+    excerpt?: string;
+  }) =>
+    request<BlogPost>('/api/blog/posts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteBlogPost: (postId: number) =>
+    request<{ ok: boolean }>(`/api/blog/posts/${postId}`, { method: 'DELETE' }),
+  uploadBlogMedia: (dataUrl: string, fileName = 'image.png') =>
+    request<{ id: number; url: string }>('/api/blog/media', {
+      method: 'POST',
+      body: JSON.stringify({ data: dataUrl, fileName }),
+    }),
 
   // Settings
   getSettings: () => request<AppSettings>('/api/settings'),
