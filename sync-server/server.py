@@ -88,12 +88,22 @@ def is_ignored(norm: str, parts: list[str] | None = None, base: str | None = Non
     return False
 
 
+_SHA_CACHE: dict[str, tuple[int, int, str]] = {}
+
+
 def sha256_file(path: Path) -> str:
+    st = path.stat()
+    key = str(path)
+    cached = _SHA_CACHE.get(key)
+    if cached and cached[0] == st.st_size and cached[1] == st.st_mtime_ns:
+        return cached[2]
     h = hashlib.sha256()
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
-    return h.hexdigest()
+    digest = h.hexdigest()
+    _SHA_CACHE[key] = (st.st_size, st.st_mtime_ns, digest)
+    return digest
 
 
 def read_tombstones() -> dict[str, int]:

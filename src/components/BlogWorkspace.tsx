@@ -8,8 +8,13 @@ import Placeholder from '@tiptap/extension-placeholder';
 import {
   Bold,
   Check,
+  ChevronDown,
+  ChevronRight,
+  ChevronsDownUp,
   ChevronsUpDown,
   ExternalLink,
+  Folder,
+  FolderOpen,
   Globe,
   Heading2,
   Heading3,
@@ -70,6 +75,31 @@ export const BlogWorkspace: React.FC<Props> = ({
   const [filterStatus, setFilterStatus] = useState<'any' | 'publish' | 'draft'>('any');
   const [query, setQuery] = useState('');
   const [activeId, setActiveId] = useState<number | 'new' | null>(null);
+  const [expandedCats, setExpandedCats] = useState<Set<string>>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('sapphire_blog_expanded_cats') || '[]');
+      if (Array.isArray(saved)) return new Set(saved.map(String));
+    } catch {
+      // ignore
+    }
+    return new Set();
+  });
+
+  const persistExpanded = (next: Set<string>) => {
+    setExpandedCats(next);
+    try {
+      localStorage.setItem('sapphire_blog_expanded_cats', JSON.stringify(Array.from(next)));
+    } catch {
+      // ignore
+    }
+  };
+
+  const toggleCatFolder = (key: string) => {
+    const next = new Set(expandedCats);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    persistExpanded(next);
+  };
 
   const [title, setTitle] = useState('');
   const [selectedCats, setSelectedCats] = useState<number[]>([]);
@@ -284,6 +314,50 @@ export const BlogWorkspace: React.FC<Props> = ({
     return m;
   }, [categories]);
 
+  const categoryGroups = useMemo(() => {
+    const groups: { key: string; name: string; isDraft?: boolean; posts: BlogPost[] }[] = [];
+    const byKey = new Map<string, BlogPost[]>();
+
+    for (const p of filteredPosts) {
+      if (p.status === 'draft' && filterStatus === 'any') {
+        const k = '__drafts__';
+        if (!byKey.has(k)) byKey.set(k, []);
+        byKey.get(k)!.push(p);
+        continue;
+      }
+      const catId = p.categories && p.categories.length > 0 ? p.categories[0] : null;
+      const k = catId !== null && catMap.has(catId) ? `cat:${catId}` : '__uncat__';
+      if (!byKey.has(k)) byKey.set(k, []);
+      byKey.get(k)!.push(p);
+    }
+
+    if (byKey.has('__drafts__')) {
+      groups.push({ key: '__drafts__', name: '草稿箱', isDraft: true, posts: byKey.get('__drafts__')! });
+    }
+    for (const c of categories) {
+      const k = `cat:${c.id}`;
+      const list = byKey.get(k);
+      if (list && list.length > 0) {
+        groups.push({ key: k, name: c.name, posts: list });
+      }
+    }
+    if (byKey.has('__uncat__')) {
+      groups.push({ key: '__uncat__', name: '未分类', posts: byKey.get('__uncat__')! });
+    }
+    return groups;
+  }, [catMap, categories, filterStatus, filteredPosts]);
+
+  const allExpanded =
+    categoryGroups.length > 0 && categoryGroups.every((g) => expandedCats.has(g.key));
+
+  const toggleAllCats = () => {
+    if (allExpanded) {
+      persistExpanded(new Set());
+    } else {
+      persistExpanded(new Set(categoryGroups.map((g) => g.key)));
+    }
+  };
+
   const toggleCat = (id: number) => {
     setSelectedCats((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
     setDirty(true);
@@ -298,8 +372,17 @@ export const BlogWorkspace: React.FC<Props> = ({
           <div className="blog-sidebar-title">
             <Globe size={14} />
             <span>{blogConfig.siteName || '我的博客'}</span>
+            {posts.length > 0 && <span className="blog-total-badge">{posts.length}</span>}
           </div>
           <div className="blog-top-actions">
+            <button
+              type="button"
+              className="sb-icon-btn"
+              title={allExpanded ? '全部折叠' : '全部展开'}
+              onClick={toggleAllCats}
+            >
+              {allExpanded ? <ChevronsDownUp size={14} /> : <ChevronsUpDown size={14} />}
+            </button>
             <button
               type="button"
               className="sb-icon-btn"
@@ -367,24 +450,67 @@ export const BlogWorkspace: React.FC<Props> = ({
           {!error && !loading && filteredPosts.length === 0 && (
             <div className="blog-empty-hint">暂无匹配文章</div>
           )}
-          {filteredPosts.map((p) => (
-            <button
-              key={p.id}
-              type="button"
-              className={`blog-post-row${activeId === p.id ? ' active' : ''}`}
-              onClick={() => openPost(p)}
-            >
-              <div className="blog-post-row-title">{p.title || '无标题'}</div>
-              <div className="blog-post-row-meta">
-                <span className={`blog-dot is-${p.status === 'publish' ? 'pub' : 'draft'}`} />
-                <span>{p.status === 'publish' ? '已发布' : '草稿'}</span>
-                <span>· {formatShortDate(p.date)}</span>
-                {p.categories?.[0] && catMap.get(p.categories[0]) && (
-                  <span className="blog-cat-tag">{catMap.get(p.categories[0])}</span>
-                )}
-              </div>
-            </button>
-          ))}
+          {query.trim() ? (
+            filteredPosts.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                className={`blog-post-row${activeId === p.id ? ' active' : ''}`}
+                onClick={() => openPost(p)}
+              >
+                <div className="blog-post-row-title">{p.title || '无标题'}</div>
+                <div className="blog-post-row-meta">
+                  <span className={`blog-dot is-${p.status === 'publish' ? 'pub' : 'draft'}`} />
+                  <span>{formatShortDate(p.date)}</span>
+                  {p.categories?.[0] && catMap.get(p.categories[0]) && (
+                    <span className="blog-cat-tag">{catMap.get(p.categories[0])}</span>
+                  )}
+                </div>
+              </button>
+            ))
+          ) : (
+            categoryGroups.map((g) => {
+              const isOpen = expandedCats.has(g.key);
+              return (
+                <div key={g.key} className="blog-cat-group">
+                  <button
+                    type="button"
+                    className={`blog-cat-head${isOpen ? ' is-open' : ''}`}
+                    data-blog-cat={g.name}
+                    onClick={() => toggleCatFolder(g.key)}
+                  >
+                    <span className="blog-cat-chev">
+                      {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    </span>
+                    <span className={`blog-cat-ico${g.isDraft ? ' is-draft' : ''}`}>
+                      {isOpen ? <FolderOpen size={13} /> : <Folder size={13} />}
+                    </span>
+                    <span className="blog-cat-name">{g.name}</span>
+                    <span className="blog-cat-count">{g.posts.length}</span>
+                  </button>
+                  {isOpen && (
+                    <div className="blog-cat-children">
+                      {g.posts.map((p) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          className={`blog-post-row is-nested${activeId === p.id ? ' active' : ''}`}
+                          title={p.title || '无标题'}
+                          onClick={() => openPost(p)}
+                        >
+                          <div className="blog-post-row-title">{p.title || '无标题'}</div>
+                          <div className="blog-post-row-meta">
+                            <span className={`blog-dot is-${p.status === 'publish' ? 'pub' : 'draft'}`} />
+                            <span>{formatShortDate(p.date)}</span>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
         </div>
 
         <div className="sidebar-foot">
