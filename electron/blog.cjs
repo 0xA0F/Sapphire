@@ -203,18 +203,31 @@ class BlogManager {
 
   async listPosts({ status = 'any', search = '', perPage = 100 } = {}) {
     const cfg = this.getConfig();
-    const sp = new URLSearchParams();
-    sp.set('context', 'edit');
-    sp.set('per_page', String(Math.min(100, Math.max(1, Number(perPage) || 100))));
-    sp.set('status', status || 'any');
-    if (search) sp.set('search', search);
-    const res = await wpRequest({
-      url: `${cfg.siteUrl}/wp-json/wp/v2/posts?${sp.toString()}`,
-      headers: this.authHeaders(cfg),
-    });
-    if (res.status !== 200) throw new Error(`拉取文章失败 (HTTP ${res.status})`);
-    const arr = JSON.parse(res.body.toString('utf8'));
-    return arr.map(formatPost);
+    const headers = this.authHeaders(cfg);
+    const size = Math.min(100, Math.max(1, Number(perPage) || 100));
+    const all = [];
+    let page = 1;
+    let totalPages = 1;
+    while (page <= totalPages && page <= 20) {
+      const sp = new URLSearchParams();
+      sp.set('context', 'edit');
+      sp.set('per_page', String(size));
+      sp.set('page', String(page));
+      sp.set('status', status || 'any');
+      if (search) sp.set('search', search);
+      const res = await wpRequest({
+        url: `${cfg.siteUrl}/wp-json/wp/v2/posts?${sp.toString()}`,
+        headers,
+      });
+      if (res.status !== 200) throw new Error(`拉取文章失败 (HTTP ${res.status})`);
+      const arr = JSON.parse(res.body.toString('utf8'));
+      if (Array.isArray(arr)) all.push(...arr.map(formatPost));
+      const tp = Number(res.headers['x-wp-totalpages'] || 1);
+      if (Number.isFinite(tp) && tp > totalPages) totalPages = tp;
+      if (!Array.isArray(arr) || arr.length < size) break;
+      page += 1;
+    }
+    return all;
   }
 
   async getPost(postId) {

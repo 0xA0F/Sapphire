@@ -330,16 +330,22 @@ export const BlogWorkspace: React.FC<Props> = ({
             />
           </div>
           <div className="blog-status-pills">
-            {(['any', 'publish', 'draft'] as const).map((st) => (
-              <button
-                key={st}
-                type="button"
-                className={`blog-pill${filterStatus === st ? ' active' : ''}`}
-                onClick={() => setFilterStatus(st)}
-              >
-                {st === 'any' ? '全部' : st === 'publish' ? '已发布' : '草稿'}
-              </button>
-            ))}
+            {(['any', 'publish', 'draft'] as const).map((st) => {
+              const count =
+                st === 'any'
+                  ? posts.length
+                  : posts.filter((p) => (st === 'publish' ? p.status === 'publish' : p.status === 'draft')).length;
+              return (
+                <button
+                  key={st}
+                  type="button"
+                  className={`blog-pill${filterStatus === st ? ' active' : ''}`}
+                  onClick={() => setFilterStatus(st)}
+                >
+                  {st === 'any' ? `全部 ${count}` : st === 'publish' ? `已发布 ${count}` : `草稿 ${count}`}
+                </button>
+              );
+            })}
           </div>
         </div>
 
