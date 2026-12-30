@@ -3405,7 +3405,7 @@ body.is-sidebar-dragging * {
 .footer-sync-ms {
   font-variant-numeric: tabular-nums;
   font-size: 11px;
-  opacity: 0.85;
+  font-weight: 500;
 }
 .footer-sync-ms.is-fast {
   color: #22c55e;
@@ -3419,6 +3419,24 @@ body.is-sidebar-dragging * {
 .sync-latency-inline {
   font-variant-numeric: tabular-nums;
   color: #22c55e;
+}
+:root[data-theme="light"] .footer-sync-ms.is-fast,
+:root[data-theme="light"] .sb-sync-pop-ms.is-fast,
+:root[data-theme="light"] .sync-latency-inline,
+:root[data-theme="light"] .blog-saved-flash,
+:root[data-theme="light"] .blog-post-row.active .blog-post-row-title {
+  color: #15803d;
+}
+:root[data-theme="light"] .footer-sync-ms.is-mid,
+:root[data-theme="light"] .sb-sync-pop-ms.is-mid,
+:root[data-theme="light"] .footer-sync-pill.is-err,
+:root[data-theme="light"] .sb-sync-pop-err,
+:root[data-theme="light"] .ss-draft-tag {
+  color: #b45309;
+}
+:root[data-theme="light"] .footer-sync-ms.is-slow,
+:root[data-theme="light"] .sb-sync-pop-ms.is-slow {
+  color: #b91c1c;
 }
 .sidebar-foot {
   position: relative;
