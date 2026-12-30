@@ -3669,35 +3669,58 @@ body.is-sidebar-dragging * {
 .blog-top-row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 10px 12px 6px;
+  height: 40px;
+  padding: 0 12px 0 74px;
   flex-shrink: 0;
   -webkit-app-region: drag;
 }
 .blog-sidebar-title {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   font-size: 13px;
   font-weight: 600;
   color: var(--md-sys-color-on-surface);
-  padding-left: 66px;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.blog-total-badge {
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--md-sys-color-on-surface-variant);
-  font-variant-numeric: tabular-nums;
-  opacity: 0.78;
+.blog-title-ico {
+  color: var(--md-sys-color-primary);
+  flex-shrink: 0;
 }
-.blog-top-actions {
+.blog-action-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-around;
+  height: 34px;
+  padding: 0 8px;
+  border-top: 1px solid var(--md-sys-color-outline-variant);
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+  flex-shrink: 0;
+}
+.blog-icon-btn {
+  width: 28px;
+  height: 26px;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  -webkit-app-region: no-drag;
+  justify-content: center;
+  border: none;
+  border-radius: var(--md-sys-shape-corner-small);
+  background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.blog-icon-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+@media (hover: hover) {
+  .blog-icon-btn:hover:not(:disabled) {
+    background: var(--md-sys-color-surface-container-highest);
+    color: var(--md-sys-color-on-surface);
+  }
 }
 .blog-filter-bar {
   display: flex;

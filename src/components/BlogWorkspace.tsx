@@ -59,6 +59,19 @@ function formatShortDate(iso: string): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
+// Module-level session cache so switching Notebook <-> Blog is instant (zero repeated re-fetching)
+const blogMemoryCache: {
+  siteUrl: string;
+  posts: BlogPost[];
+  categories: BlogCategory[];
+  loaded: boolean;
+} = {
+  siteUrl: '',
+  posts: [],
+  categories: [],
+  loaded: false,
+};
+
 export const BlogWorkspace: React.FC<Props> = ({
   sidebarWidth,
   blogConfig,
@@ -68,8 +81,9 @@ export const BlogWorkspace: React.FC<Props> = ({
   onOpenSettings,
   onToast,
 }) => {
-  const [posts, setPosts] = useState<BlogPost[]>([]);
-  const [categories, setCategories] = useState<BlogCategory[]>([]);
+  const cacheValid = blogMemoryCache.loaded && blogMemoryCache.siteUrl === blogConfig.siteUrl;
+  const [posts, setPosts] = useState<BlogPost[]>(() => (cacheValid ? blogMemoryCache.posts : []));
+  const [categories, setCategories] = useState<BlogCategory[]>(() => (cacheValid ? blogMemoryCache.categories : []));
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [filterStatus, setFilterStatus] = useState<'any' | 'publish' | 'draft'>('any');
@@ -168,7 +182,12 @@ export const BlogWorkspace: React.FC<Props> = ({
     [editor, onToast]
   );
 
-  const loadPosts = useCallback(async () => {
+  const loadPosts = useCallback(async (force = false) => {
+    if (!force && blogMemoryCache.loaded && blogMemoryCache.siteUrl === blogConfig.siteUrl) {
+      setPosts(blogMemoryCache.posts);
+      setCategories(blogMemoryCache.categories);
+      return;
+    }
     setLoading(true);
     setError(null);
     try {
@@ -176,6 +195,10 @@ export const BlogWorkspace: React.FC<Props> = ({
         api.listBlogPosts({ status: 'any' }),
         api.listBlogCategories().catch(() => [] as BlogCategory[]),
       ]);
+      blogMemoryCache.siteUrl = blogConfig.siteUrl;
+      blogMemoryCache.posts = pList;
+      blogMemoryCache.categories = cList;
+      blogMemoryCache.loaded = true;
       setPosts(pList);
       setCategories(cList);
     } catch (err: any) {
@@ -183,10 +206,10 @@ export const BlogWorkspace: React.FC<Props> = ({
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [blogConfig.siteUrl]);
 
   useEffect(() => {
-    void loadPosts();
+    void loadPosts(false);
   }, [loadPosts]);
 
   useEffect(() => {
@@ -260,8 +283,11 @@ export const BlogWorkspace: React.FC<Props> = ({
         setDirty(false);
         setPosts((prev) => {
           const exists = prev.some((p) => p.id === saved.id);
-          if (exists) return prev.map((p) => (p.id === saved.id ? saved : p));
-          return [saved, ...prev];
+          const next = exists ? prev.map((p) => (p.id === saved.id ? saved : p)) : [saved, ...prev];
+          if (blogMemoryCache.siteUrl === blogConfig.siteUrl) {
+            blogMemoryCache.posts = next;
+          }
+          return next;
         });
         onToast(
           finalStatus === 'publish'
@@ -284,7 +310,13 @@ export const BlogWorkspace: React.FC<Props> = ({
     if (!window.confirm(`确定将「${title || '此文章'}」移入博客回收站吗？`)) return;
     try {
       await api.deleteBlogPost(activeId);
-      setPosts((prev) => prev.filter((p) => p.id !== activeId));
+      setPosts((prev) => {
+        const next = prev.filter((p) => p.id !== activeId);
+        if (blogMemoryCache.siteUrl === blogConfig.siteUrl) {
+          blogMemoryCache.posts = next;
+        }
+        return next;
+      });
       setActiveId(null);
       setTitle('');
       setPostLink('');
@@ -370,36 +402,37 @@ export const BlogWorkspace: React.FC<Props> = ({
       <aside className="sidebar blog-sidebar" style={{ width: sidebarWidth }}>
         <div className="sidebar-top-row blog-top-row">
           <div className="blog-sidebar-title">
-            <Globe size={14} />
+            <Globe size={14} className="blog-title-ico" />
             <span>{blogConfig.siteName || '我的博客'}</span>
-            {posts.length > 0 && <span className="blog-total-badge">{posts.length}</span>}
           </div>
-          <div className="blog-top-actions">
-            <button
-              type="button"
-              className="sb-icon-btn"
-              title={allExpanded ? '全部折叠' : '全部展开'}
-              onClick={toggleAllCats}
-            >
-              {allExpanded ? <ChevronsDownUp size={14} /> : <ChevronsUpDown size={14} />}
-            </button>
-            <button
-              type="button"
-              className="sb-icon-btn"
-              title="刷新文章列表"
-              onClick={() => void loadPosts()}
-            >
-              <RefreshCw size={14} className={loading ? 'spin' : ''} />
-            </button>
-            <button
-              type="button"
-              className="sb-icon-btn"
-              title="新建文章"
-              onClick={startNewPost}
-            >
-              <Plus size={15} />
-            </button>
-          </div>
+        </div>
+
+        <div className="blog-action-strip">
+          <button
+            type="button"
+            className="blog-icon-btn"
+            title="新建文章"
+            onClick={startNewPost}
+          >
+            <Plus size={15} />
+          </button>
+          <button
+            type="button"
+            className="blog-icon-btn"
+            title="刷新博客列表"
+            disabled={loading}
+            onClick={() => void loadPosts(true)}
+          >
+            <RefreshCw size={14} className={loading ? 'spin' : ''} />
+          </button>
+          <button
+            type="button"
+            className="blog-icon-btn"
+            title={allExpanded ? '全部折叠' : '全部展开'}
+            onClick={toggleAllCats}
+          >
+            {allExpanded ? <ChevronsDownUp size={14} /> : <ChevronsUpDown size={14} />}
+          </button>
         </div>
 
         <div className="blog-filter-bar">
