@@ -831,7 +831,35 @@ export const NoteEditor: React.FC<Props> = ({
       />
 
       {/* Scrollable Writing Surface (Title + Folder + Remark scroll naturally with text!) */}
-      <div ref={editorScrollRef} className={`editor-scroll img-size-${imageSize}`}>
+      <div
+        ref={editorScrollRef}
+        className={`editor-scroll img-size-${imageSize}`}
+        onMouseDown={(e) => {
+          if (sourceMode || !editor || e.button !== 0) return;
+          const scroller = e.currentTarget;
+          // Ignore scrollbar clicks
+          const sRect = scroller.getBoundingClientRect();
+          if (e.clientX >= sRect.left + scroller.clientWidth) return;
+          const target = e.target as HTMLElement | null;
+          if (!target) return;
+          if (target.closest('.ProseMirror, .doc-header-inline, button, input, textarea, .table-ctrl')) return;
+          e.preventDefault();
+          const { lastChild } = editor.state.doc;
+          const isContainerOrText =
+            !lastChild ||
+            lastChild.isTextblock ||
+            lastChild.type.name === 'bulletList' ||
+            lastChild.type.name === 'orderedList' ||
+            lastChild.type.name === 'taskList' ||
+            lastChild.type.name === 'blockquote';
+          if (!isContainerOrText) {
+            const endPos = editor.state.doc.content.size;
+            editor.chain().insertContentAt(endPos, { type: 'paragraph' }).focus('end').run();
+          } else {
+            editor.chain().focus('end').run();
+          }
+        }}
+      >
         <div className="editor-paper">
           <div className="doc-header-inline">
             <div className="doc-title-row">

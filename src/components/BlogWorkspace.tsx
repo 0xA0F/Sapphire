@@ -1165,7 +1165,20 @@ export const BlogWorkspace: React.FC<Props> = ({
               </div>
             </div>
 
-            <div className="blog-editor-scroll">
+            <div
+              className="blog-editor-scroll"
+              onMouseDown={(e) => {
+                if (!editor || e.button !== 0) return;
+                const scroller = e.currentTarget;
+                const sRect = scroller.getBoundingClientRect();
+                if (e.clientX >= sRect.left + scroller.clientWidth) return;
+                const target = e.target as HTMLElement | null;
+                if (!target) return;
+                if (target.closest('.ProseMirror, .blog-title-input, .blog-cats-row, button, input, textarea')) return;
+                e.preventDefault();
+                editor.chain().focus('end').run();
+              }}
+            >
               <div className="blog-editor-inner">
                 <input
                   type="text"
