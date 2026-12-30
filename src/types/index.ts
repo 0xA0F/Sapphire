@@ -267,6 +267,7 @@ export interface SyncStatus {
   hasToken: boolean;
   autoSyncIntervalS: number;
   syncing: boolean;
+  pendingPush?: boolean;
   lastSyncAt: string | null;
   lastError: string | null;
   lastSummary: {
@@ -278,6 +279,7 @@ export interface SyncStatus {
   } | null;
   fileCount: number;
   conflicts: number;
+  latencyMs?: number | null;
 }
 
 export interface StorageRecentItem {

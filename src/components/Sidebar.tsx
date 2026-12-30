@@ -1313,7 +1313,7 @@ export const Sidebar: React.FC<Props> = ({
                 : syncStatus?.lastError
                   ? `云同步异常：${syncStatus.lastError}`
                   : syncStatus?.enabled
-                    ? '云同步已开启（点击管理）'
+                    ? `云端已连接${typeof syncStatus.latencyMs === 'number' ? ` · ${syncStatus.latencyMs} ms` : ''}（点击管理）`
                     : '云同步未开启（点击配置）'
             }
             onClick={() => onOpenSettings('sync')}

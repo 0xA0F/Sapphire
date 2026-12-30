@@ -11,7 +11,7 @@ import {
   CodeXml,
   Eye,
 } from 'lucide-react';
-import type { AiConfig, BrushModalRequest, ImageSizePreset, MediaViewportState, Note } from '../types';
+import type { AiConfig, BrushModalRequest, ImageSizePreset, MediaViewportState, Note, SyncStatus } from '../types';
 import { api, buildNoteBrowserUrl, extractImageNames } from '../services/api';
 import { markdownToTipTapHtml, tipTapHtmlToMarkdown } from '../services/markdown';
 import { buildEditorExtensions, type NoteImageCallbacks } from '../editor/extensions';
@@ -28,6 +28,8 @@ interface Props {
   lastHighlightColor: string;
   lastTextColor: string;
   aiConfig: AiConfig;
+  syncStatus?: SyncStatus | null;
+  onOpenSyncSettings?: () => void;
   onHighlightColorChange: (color: string) => void;
   onTextColorChange: (color: string) => void;
   onImageSizeChange: (size: ImageSizePreset) => void;
@@ -54,6 +56,8 @@ export const NoteEditor: React.FC<Props> = ({
   lastHighlightColor,
   lastTextColor,
   aiConfig,
+  syncStatus,
+  onOpenSyncSettings,
   onHighlightColorChange,
   onTextColorChange,
   onImageSizeChange,
@@ -914,23 +918,62 @@ export const NoteEditor: React.FC<Props> = ({
             {saveState === 'saved' && (
               <>
                 <Check size={12} />
-                <span>已保存 {savedTime}</span>
+                <span>本地已保存 {savedTime}</span>
               </>
             )}
             {saveState === 'saving' && (
               <>
                 <Loader2 size={12} className="spin" />
-                <span>保存中...</span>
+                <span>本地保存中...</span>
               </>
             )}
-            {saveState === 'dirty' && <span>未保存</span>}
+            {saveState === 'dirty' && <span>本地未保存</span>}
             {saveState === 'error' && (
               <>
                 <AlertCircle size={12} />
-                <span>保存失败</span>
+                <span>本地保存失败</span>
               </>
             )}
           </span>
+          {syncStatus?.enabled && (() => {
+            const ms = typeof syncStatus.latencyMs === 'number' ? syncStatus.latencyMs : null;
+            const msTone = ms === null ? '' : ms < 200 ? 'is-fast' : ms < 600 ? 'is-mid' : 'is-slow';
+            const cls = syncStatus.lastError
+              ? 'is-err'
+              : syncStatus.syncing
+                ? 'is-busy'
+                : syncStatus.pendingPush
+                  ? 'is-pending'
+                  : 'is-ok';
+            const label = syncStatus.lastError
+              ? '云端离线'
+              : syncStatus.syncing
+                ? '云端同步中...'
+                : syncStatus.pendingPush
+                  ? '待推送至云端...'
+                  : '云端已同步';
+            return (
+              <>
+                <span className="footer-sep">·</span>
+                <button
+                  type="button"
+                  className={`footer-sync-pill ${cls}`}
+                  title={
+                    syncStatus.lastError
+                      ? `云同步异常：${syncStatus.lastError}（本地文件完全安全，点击查看设置）`
+                      : `点击打开云同步设置${syncStatus.lastSyncAt ? ` · 上次同步 ${new Date(syncStatus.lastSyncAt).toLocaleTimeString('zh-CN', { hour12: false })}` : ''}`
+                  }
+                  onClick={() => onOpenSyncSettings?.()}
+                >
+                  <span className="footer-sync-dot" />
+                  <span>{label}</span>
+                  {ms !== null && !syncStatus.lastError && !syncStatus.syncing && (
+                    <span className={`footer-sync-ms ${msTone}`}>{ms} ms</span>
+                  )}
+                </button>
+              </>
+            );
+          })()}
           <span className="footer-sep">·</span>
           <span>字数：{wordCount}</span>
         </div>

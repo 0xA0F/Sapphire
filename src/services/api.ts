@@ -65,7 +65,7 @@ export const api = {
       body: JSON.stringify(partial),
     }),
   testSyncConnection: (payload: { serverUrl: string; token: string }) =>
-    request<{ ok: boolean; serverFileCount: number }>('/api/sync/test', {
+    request<{ ok: boolean; serverFileCount: number; latencyMs?: number }>('/api/sync/test', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

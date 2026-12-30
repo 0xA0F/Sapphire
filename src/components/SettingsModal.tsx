@@ -1032,7 +1032,8 @@ export const SettingsModal: React.FC<Props> = ({
                     serverUrl: syncCfg.serverUrl,
                     token: syncCfg.token,
                   });
-                  setSyncTestMsg({ ok: true, text: `连接成功 · 云端已有 ${res.serverFileCount} 个文件` });
+                  const msTxt = typeof res.latencyMs === 'number' ? ` · ${res.latencyMs} ms` : '';
+                  setSyncTestMsg({ ok: true, text: `连接成功${msTxt} · 云端已有 ${res.serverFileCount} 个文件` });
                 } catch (err: any) {
                   setSyncTestMsg({ ok: false, text: err?.message || '连接失败' });
                 } finally {
@@ -1088,6 +1089,9 @@ export const SettingsModal: React.FC<Props> = ({
                       </div>
                       <div className="storage-size-meta">
                         <span>最近同步：{lastSyncText}</span>
+                        {typeof syncStatus?.latencyMs === 'number' && !syncStatus.lastError && (
+                          <span className="sync-latency-inline"> · 延迟 {syncStatus.latencyMs} ms</span>
+                        )}
                         {syncStatus?.lastError && (
                           <span className="sync-err-inline"> · {syncStatus.lastError}</span>
                         )}

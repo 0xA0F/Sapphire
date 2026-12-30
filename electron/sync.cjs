@@ -126,11 +126,13 @@ class SyncManager {
 
     this.state = {
       syncing: false,
+      pendingPush: false,
       lastSyncAt: null,
       lastError: null,
       lastSummary: null,
       fileCount: 0,
       conflicts: 0,
+      latencyMs: null,
     };
   }
 
@@ -248,11 +250,13 @@ class SyncManager {
       hasToken: Boolean(cfg.token),
       autoSyncIntervalS: cfg.autoSyncIntervalS,
       syncing: this.state.syncing,
+      pendingPush: this.state.pendingPush,
       lastSyncAt: this.state.lastSyncAt,
       lastError: this.state.lastError,
       lastSummary: this.state.lastSummary,
       fileCount: this.state.fileCount,
       conflicts: this.state.conflicts,
+      latencyMs: this.state.latencyMs,
     };
   }
 
@@ -299,6 +303,7 @@ class SyncManager {
   scheduleDebouncedSync(delayMs = 3000) {
     const cfg = this.getConfig();
     if (!cfg.enabled || !cfg.serverUrl || !cfg.token) return;
+    this.state.pendingPush = true;
     if (this._debounceTimer) clearTimeout(this._debounceTimer);
     this._debounceTimer = setTimeout(() => {
       this._debounceTimer = null;
@@ -314,11 +319,13 @@ class SyncManager {
     if (!serverUrl) throw new Error('请先填写服务器地址');
     if (!token) throw new Error('请先填写同步密钥');
 
+    const t0 = Date.now();
     const health = await httpRequest({
       url: `${serverUrl}/health`,
       method: 'GET',
       timeoutMs: 12000,
     });
+    const latencyMs = Math.max(1, Date.now() - t0);
     if (health.status !== 200) {
       throw new Error(`无法连接同步服务 (HTTP ${health.status})`);
     }
@@ -334,10 +341,12 @@ class SyncManager {
     if (manifest.status !== 200) {
       throw new Error(`校验失败 (HTTP ${manifest.status})`);
     }
+    this.state.latencyMs = latencyMs;
     const data = JSON.parse(manifest.body.toString('utf8'));
     return {
       ok: true,
       serverFileCount: Array.isArray(data.files) ? data.files.length : 0,
+      latencyMs,
     };
   }
 
@@ -466,6 +475,7 @@ class SyncManager {
 
     this._syncing = true;
     this.state.syncing = true;
+    this.state.pendingPush = false;
     this.state.lastError = null;
 
     const vaultDir = this.getVaultDir();
@@ -477,12 +487,14 @@ class SyncManager {
     let remoteChanged = false;
 
     try {
+      const t0 = Date.now();
       const manifestRes = await httpRequest({
         url: `${cfg.serverUrl}/v1/manifest`,
         method: 'GET',
         headers: { Authorization: `Bearer ${cfg.token}` },
         timeoutMs: 20000,
       });
+      this.state.latencyMs = Math.max(1, Date.now() - t0);
       if (manifestRes.status === 401) {
         throw new Error('同步密钥无效 (401)，请在设置中检查');
       }

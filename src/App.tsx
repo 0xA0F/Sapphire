@@ -1087,6 +1087,12 @@ export const App: React.FC = () => {
     } catch {
       // ignore
     }
+    window.setTimeout(() => {
+      void api.getSyncStatus().then((st) => setSyncStatus(st)).catch(() => {});
+    }, 350);
+    window.setTimeout(() => {
+      void api.getSyncStatus().then((st) => setSyncStatus(st)).catch(() => {});
+    }, 4500);
   }, [fetchTree]);
 
   useEffect(() => {
@@ -1665,6 +1671,8 @@ export const App: React.FC = () => {
                     lastHighlightColor={settings.lastHighlightColor}
                     lastTextColor={settings.lastTextColor}
                     aiConfig={normalizeAiConfig(settings.ai)}
+                    syncStatus={syncStatus}
+                    onOpenSyncSettings={() => setSettingsTab('sync')}
                     onHighlightColorChange={(c) => updateSettings({ lastHighlightColor: c })}
                     onTextColorChange={(c) => updateSettings({ lastTextColor: c })}
                     onImageSizeChange={(sz: ImageSizePreset) => updateSettings({ imageSize: sz })}
