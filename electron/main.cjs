@@ -30,7 +30,56 @@ let notebookDb = null;
 let syncManager = null;
 let blogManager = null;
 let activePort = 8899;
-const SCRATCHPAD_SHORTCUT = 'Alt+Shift+N';
+const SCRATCHPAD_SHORTCUT_PRESETS = [
+  'Alt+Shift+Space',
+  'Control+Alt+N',
+  'CommandOrControl+Shift+J',
+  'Alt+Shift+N',
+  'CommandOrControl+Shift+K',
+];
+let scratchpadShortcut = 'Alt+Shift+Space';
+let scratchpadShortcutRegistered = false;
+
+function formatShortcutLabel(acc) {
+  const isMac = process.platform === 'darwin';
+  if (!isMac) return acc.replace('CommandOrControl', 'Ctrl');
+  return acc
+    .replace('CommandOrControl', '⌘')
+    .replace('Control', '⌃')
+    .replace('Alt', '⌥')
+    .replace('Option', '⌥')
+    .replace('Shift', '⇧')
+    .replace(/\+/g, '');
+}
+
+function getScratchpadConfigPath() {
+  return path.join(app.getPath('userData'), 'scratchpad-config.json');
+}
+
+function loadScratchpadShortcut() {
+  try {
+    const fp = getScratchpadConfigPath();
+    if (fs.existsSync(fp)) {
+      const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
+      if (typeof parsed?.shortcut === 'string' && parsed.shortcut.trim()) {
+        return parsed.shortcut.trim();
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return 'Alt+Shift+Space';
+}
+
+function saveScratchpadShortcut(shortcut) {
+  try {
+    const fp = getScratchpadConfigPath();
+    fs.mkdirSync(path.dirname(fp), { recursive: true });
+    fs.writeFileSync(fp, JSON.stringify({ shortcut }, null, 2), 'utf8');
+  } catch {
+    // ignore
+  }
+}
 
 function getDefaultDataDir() {
   return path.join(app.getPath('userData'), 'data');
@@ -627,6 +676,66 @@ function registerIpc() {
       scratchpadWindow.setAlwaysOnTop(next, 'floating');
     }
     return { ok: true, pinned: next };
+  });
+
+  ipcMain.handle('notebook:getScratchpadShortcut', () => {
+    return {
+      shortcut: scratchpadShortcut,
+      label: formatShortcutLabel(scratchpadShortcut),
+      registered: scratchpadShortcutRegistered,
+      presets: SCRATCHPAD_SHORTCUT_PRESETS.map((id) => ({ id, label: formatShortcutLabel(id) })),
+    };
+  });
+
+  ipcMain.handle('notebook:setScratchpadShortcut', (_evt, nextShortcut) => {
+    const candidate = String(nextShortcut || '').trim();
+    if (!candidate) return { ok: false, error: '快捷键为空' };
+    try {
+      globalShortcut.unregister(scratchpadShortcut);
+    } catch {
+      // ignore
+    }
+    let ok = false;
+    try {
+      ok = globalShortcut.register(candidate, () => {
+        if (typeof global.__toggleSapphireScratchpad === 'function') {
+          void global.__toggleSapphireScratchpad(false);
+        }
+      });
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      // Restore previous shortcut if new one failed
+      try {
+        scratchpadShortcutRegistered = globalShortcut.register(scratchpadShortcut, () => {
+          if (typeof global.__toggleSapphireScratchpad === 'function') {
+            void global.__toggleSapphireScratchpad(false);
+          }
+        });
+      } catch {
+        scratchpadShortcutRegistered = false;
+      }
+      return {
+        ok: false,
+        error: `快捷键 ${formatShortcutLabel(candidate)} 注册失败，可能被系统占用`,
+        shortcut: scratchpadShortcut,
+        label: formatShortcutLabel(scratchpadShortcut),
+        registered: scratchpadShortcutRegistered,
+      };
+    }
+    scratchpadShortcut = candidate;
+    scratchpadShortcutRegistered = true;
+    saveScratchpadShortcut(candidate);
+    if (tray && !tray.isDestroyed()) {
+      tray.setToolTip(`Sapphire 随手记 (${formatShortcutLabel(candidate)})`);
+    }
+    return {
+      ok: true,
+      shortcut: scratchpadShortcut,
+      label: formatShortcutLabel(scratchpadShortcut),
+      registered: true,
+    };
   });
 
   ipcMain.handle('notebook:showMainWindow', async () => {
@@ -1329,13 +1438,12 @@ if (!gotSingleInstanceLock) {
       initialPinned = true;
     }
     scratchpadWindow = new BrowserWindow({
-      width: 440,
-      height: 380,
-      minWidth: 320,
+      width: 460,
+      height: 360,
+      minWidth: 340,
       minHeight: 220,
       show: false,
       frame: false,
-      titleBarStyle: 'hidden',
       resizable: true,
       minimizable: false,
       maximizable: false,
@@ -1352,7 +1460,10 @@ if (!gotSingleInstanceLock) {
         spellcheck: false,
       },
     });
-    if (initialPinned && process.platform === 'darwin') {
+    if (process.platform === 'darwin') {
+      if (typeof scratchpadWindow.setWindowButtonVisibility === 'function') {
+        scratchpadWindow.setWindowButtonVisibility(false);
+      }
       scratchpadWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
     }
     scratchpadWindow.on('move', () => {
@@ -1383,10 +1494,18 @@ if (!gotSingleInstanceLock) {
     if (!win.isVisible() || fromTray) {
       positionScratchpadWindow(fromTray);
     }
+    if (process.platform === 'darwin') {
+      try {
+        app.focus({ steal: true });
+      } catch {
+        // ignore
+      }
+    }
     win.show();
     win.focus();
     win.webContents.send('scratchpad:shown');
   };
+  global.__toggleSapphireScratchpad = toggleScratchpad;
 
   const setupTray = () => {
     if (tray && !tray.isDestroyed()) return;
@@ -1396,11 +1515,10 @@ if (!gotSingleInstanceLock) {
       icon.setTemplateImage(true);
     }
     tray = new Tray(icon);
-    tray.setToolTip(`Sapphire 随手记 (${process.platform === 'darwin' ? '⌥⇧N' : 'Alt+Shift+N'})`);
+    tray.setToolTip(`Sapphire 随手记 (${formatShortcutLabel(scratchpadShortcut)})`);
     const contextMenu = Menu.buildFromTemplate([
       {
-        label: '随手记',
-        accelerator: SCRATCHPAD_SHORTCUT,
+        label: `随手记 (${formatShortcutLabel(scratchpadShortcut)})`,
         click: () => void toggleScratchpad(true),
       },
       {
@@ -1453,15 +1571,17 @@ if (!gotSingleInstanceLock) {
 
     registerIpc();
     await createWindow();
+    scratchpadShortcut = loadScratchpadShortcut();
     setupTray();
     try {
-      const ok = globalShortcut.register(SCRATCHPAD_SHORTCUT, () => {
+      scratchpadShortcutRegistered = globalShortcut.register(scratchpadShortcut, () => {
         void toggleScratchpad(false);
       });
-      if (!ok) {
-        console.warn(`[Sapphire] Failed to register global shortcut ${SCRATCHPAD_SHORTCUT}`);
+      if (!scratchpadShortcutRegistered) {
+        console.warn(`[Sapphire] Failed to register global shortcut ${scratchpadShortcut}`);
       }
     } catch (err) {
+      scratchpadShortcutRegistered = false;
       console.warn('[Sapphire] Global shortcut error:', err);
     }
     // Pre-warm scratchpad window lazily so first hotkey press pops instantaneously

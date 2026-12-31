@@ -398,6 +398,19 @@ export interface DesktopBridge {
   onSyncUpdated?: (cb: (summary: any) => void) => () => void;
   hideScratchpad?: () => Promise<{ ok: boolean }>;
   setScratchpadPinned?: (pinned: boolean) => Promise<{ ok: boolean; pinned: boolean }>;
+  getScratchpadShortcut?: () => Promise<{
+    shortcut: string;
+    label: string;
+    registered: boolean;
+    presets: { id: string; label: string }[];
+  }>;
+  setScratchpadShortcut?: (shortcut: string) => Promise<{
+    ok: boolean;
+    error?: string;
+    shortcut?: string;
+    label?: string;
+    registered?: boolean;
+  }>;
   openNoteInMain?: (noteId: string) => Promise<{ ok: boolean }>;
   showMainWindow?: () => Promise<{ ok: boolean }>;
   onScratchpadShown?: (cb: () => void) => () => void;

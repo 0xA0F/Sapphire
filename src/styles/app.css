@@ -6714,26 +6714,26 @@ body.is-sidebar-dragging * {
 }
 .sp-topbar {
   flex-shrink: 0;
-  height: 36px;
+  height: 38px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  padding: 0 6px 0 8px;
+  gap: 8px;
+  padding: 0 8px 0 10px;
   border-bottom: 1px solid var(--md-sys-color-outline-variant);
   background: var(--md-sys-color-surface-container-low);
   -webkit-app-region: drag;
   user-select: none;
 }
 .sp-tabs {
-  flex: 1;
+  flex: 0 1 auto;
   min-width: 0;
   display: flex;
   align-items: center;
   gap: 3px;
   overflow-x: auto;
   scrollbar-width: none;
-  -webkit-app-region: no-drag;
+  -webkit-app-region: drag;
 }
 .sp-tabs::-webkit-scrollbar {
   display: none;
@@ -6752,6 +6752,7 @@ body.is-sidebar-dragging * {
   font-size: 11.5px;
   cursor: pointer;
   flex-shrink: 0;
+  -webkit-app-region: no-drag;
 }
 .sp-tab.is-active {
   background: var(--md-sys-color-surface);
@@ -6798,6 +6799,7 @@ body.is-sidebar-dragging * {
   color: var(--md-sys-color-on-surface-variant);
   cursor: pointer;
   flex-shrink: 0;
+  -webkit-app-region: no-drag;
 }
 .sp-icon-btn.is-pinned {
   color: #2563eb;
@@ -6837,7 +6839,7 @@ body.is-sidebar-dragging * {
   background: var(--md-sys-color-surface);
   color: var(--md-sys-color-on-surface);
   font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Menlo', monospace;
-  font-size: 14px;
+  font-size: 13.5px;
   line-height: 1.65;
   overflow-y: auto;
 }
@@ -6864,12 +6866,24 @@ body.is-sidebar-dragging * {
   align-items: center;
   gap: 8px;
 }
-.sp-kbd-hint {
-  padding: 1px 4px;
+.sp-kbd-btn {
+  padding: 1px 6px;
   border-radius: 4px;
   border: 1px solid var(--md-sys-color-outline-variant);
+  background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
   font-size: 10px;
-  opacity: 0.8;
+  cursor: pointer;
+}
+.sp-kbd-btn.is-warn {
+  border-color: #d97706;
+  color: #b45309;
+}
+@media (hover: hover) {
+  .sp-kbd-btn:hover {
+    background: var(--md-sys-color-hover-tint);
+    color: var(--md-sys-color-on-surface);
+  }
 }
 .sp-main-btn {
   display: inline-flex;

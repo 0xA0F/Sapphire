@@ -38,6 +38,17 @@ export const ScratchpadWindow: React.FC = () => {
   const [savedAt, setSavedAt] = useState('');
   const [toast, setToast] = useState<string | null>(null);
   const [promoting, setPromoting] = useState(false);
+  const [shortcutInfo, setShortcutInfo] = useState<{
+    shortcut: string;
+    label: string;
+    registered: boolean;
+    presets: { id: string; label: string }[];
+  }>({
+    shortcut: 'Alt+Shift+Space',
+    label: '⌥⇧Space',
+    registered: true,
+    presets: [],
+  });
 
   const notesRef = useRef<ScratchpadNote[]>(notes);
   const activeIdRef = useRef(activeId);
@@ -135,6 +146,9 @@ export const ScratchpadWindow: React.FC = () => {
       document.documentElement.classList.add('is-mac-electron');
     }
     void applyTheme();
+    void window.desktopBridge?.getScratchpadShortcut?.().then((info) => {
+      if (info) setShortcutInfo(info);
+    });
     void hydrate().then(() => {
       window.setTimeout(() => textareaRef.current?.focus(), 60);
     });
@@ -267,6 +281,25 @@ export const ScratchpadWindow: React.FC = () => {
     void window.desktopBridge?.hideScratchpad?.();
   }, [flushSave]);
 
+  const handleCycleShortcut = async () => {
+    const presets = shortcutInfo.presets;
+    if (!presets.length || !window.desktopBridge?.setScratchpadShortcut) return;
+    const idx = presets.findIndex((p) => p.id === shortcutInfo.shortcut);
+    const next = presets[(idx + 1) % presets.length];
+    const res = await window.desktopBridge.setScratchpadShortcut(next.id);
+    if (res.ok && res.shortcut && res.label) {
+      setShortcutInfo((prev) => ({
+        ...prev,
+        shortcut: res.shortcut!,
+        label: res.label!,
+        registered: Boolean(res.registered),
+      }));
+      showToast(`全局快捷键已改为 ${res.label}`);
+    } else {
+      showToast(res.error || '切换快捷键失败');
+    }
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Escape') {
       e.preventDefault();
@@ -355,7 +388,7 @@ export const ScratchpadWindow: React.FC = () => {
           <button
             type="button"
             className="sp-icon-btn"
-            title="收起 (Esc / ⌥⇧N，内容自动保留)"
+            title={`收起 (Esc / ${shortcutInfo.label}，内容自动保留)`}
             onClick={handleHide}
           >
             <X size={14} />
@@ -369,7 +402,7 @@ export const ScratchpadWindow: React.FC = () => {
         value={activeNote?.content || ''}
         onChange={(e) => handleChangeText(e.target.value)}
         onKeyDown={handleKeyDown}
-        placeholder="随手记点什么…（仅存本地 · 转入笔记后才同步 · Esc 收起）"
+        placeholder="随手记点什么…（仅存本地 · 转入笔记后才同步）"
         spellCheck={false}
       />
 
@@ -383,7 +416,18 @@ export const ScratchpadWindow: React.FC = () => {
         </span>
         <div className="sp-footer-right">
           <span>{charCount} 字</span>
-          <span className="sp-kbd-hint">⌥⇧N</span>
+          <button
+            type="button"
+            className={`sp-kbd-btn${shortcutInfo.registered ? '' : ' is-warn'}`}
+            title={
+              shortcutInfo.registered
+                ? `当前全局快捷键 ${shortcutInfo.label} · 点击切换快捷键`
+                : `快捷键 ${shortcutInfo.label} 注册失败 · 点击切换其他快捷键`
+            }
+            onClick={() => void handleCycleShortcut()}
+          >
+            {shortcutInfo.label}
+          </button>
           <button
             type="button"
             className="sp-main-btn"
