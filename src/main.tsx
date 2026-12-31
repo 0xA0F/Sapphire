@@ -2,7 +2,6 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { App } from './App';
 import { PopOutWindow } from './components/PopOutWindow';
-import { ScratchpadWindow } from './components/ScratchpadWindow';
 import './styles/app.css';
 
 interface ErrState {
@@ -86,7 +85,6 @@ class ErrorBoundary extends React.Component<{ children: React.ReactNode }, ErrSt
 }
 
 const searchParams = new URLSearchParams(window.location.search);
-const isScratchpad = searchParams.get('scratchpad') === '1';
 const isPopOut = searchParams.get('popout') === '1';
 const popOutNoteId = searchParams.get('noteId') || '';
 const popOutDrawingId = searchParams.get('drawingId') || '';
@@ -94,9 +92,7 @@ const popOutDrawingId = searchParams.get('drawingId') || '';
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <ErrorBoundary>
-      {isScratchpad ? (
-        <ScratchpadWindow />
-      ) : isPopOut ? (
+      {isPopOut ? (
         <PopOutWindow noteId={popOutNoteId} drawingId={popOutDrawingId} />
       ) : (
         <App />

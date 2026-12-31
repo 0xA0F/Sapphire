@@ -1441,17 +1441,9 @@ export const App: React.FC = () => {
         showToast('已将画板吸回标签栏');
       }
     });
-    const offPromoted = bridge.onScratchpadPromoted?.((noteId) => {
-      if (!noteId) return;
-      void fetchTree().then(() => {
-        void openNoteTab(noteId);
-        showToast('已从随手记转入笔记');
-      });
-    });
     return () => {
       offPreview();
       offDock();
-      offPromoted?.();
     };
   }, [fetchTree, openBrushTab, openNoteTab, showToast]);
 
