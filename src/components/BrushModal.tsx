@@ -237,6 +237,7 @@ export const BrushModal: React.FC<Props> = ({
   const [canvasReady, setCanvasReady] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
   const dirtyRef = useRef(false);
+  const savedSnapshotRef = useRef<string | null>(null);
   const [historyMeta, setHistoryMeta] = useState({ undo: 0, redo: 0 });
   const [elementCount, setElementCount] = useState(0);
   const [drawingId, setDrawingId] = useState<string | undefined>(request.drawingId);
@@ -1240,6 +1241,16 @@ export const BrushModal: React.FC<Props> = ({
     [onDirtyChange]
   );
 
+  const syncDirtyFromSnapshot = useCallback(
+    (nextBoardMode?: BoardMode) => {
+      if (savedSnapshotRef.current === null) return;
+      const curBoard = nextBoardMode ?? boardModeRef.current;
+      const snap = JSON.stringify({ boardMode: curBoard, elements: elementsRef.current });
+      markDirty(snap !== savedSnapshotRef.current);
+    },
+    [markDirty]
+  );
+
   const pushUndo = useCallback(() => {
     undoRef.current.push(JSON.parse(JSON.stringify(elementsRef.current)));
     if (undoRef.current.length > 80) undoRef.current.shift();
@@ -1639,12 +1650,15 @@ export const BrushModal: React.FC<Props> = ({
   useEffect(() => {
     let cancelled = false;
     const init = async () => {
+      let loadedBoardMode: BoardMode = boardModeRef.current;
       try {
         if (request.mode === 'edit-drawing' && request.drawingId) {
           const rec = await api.getDrawing(request.drawingId);
           if (cancelled) return;
           setDrawingId(rec.drawing_id);
-          setBoardMode(rec.board_mode || 'whiteboard');
+          loadedBoardMode = rec.board_mode || 'whiteboard';
+          setBoardMode(loadedBoardMode);
+          boardModeRef.current = loadedBoardMode;
           setBaseImgFileName(rec.base_image_file_name || '');
           const size = { w: rec.canvas_width || 1200, h: rec.canvas_height || 720 };
           setCanvasSize(size);
@@ -1690,7 +1704,9 @@ export const BrushModal: React.FC<Props> = ({
           }
           setCanvasSize({ w, h });
           canvasSizeRef.current = { w, h };
+          loadedBoardMode = 'transparent';
           setBoardMode('transparent');
+          boardModeRef.current = 'transparent';
         }
       } catch (err: any) {
         onToastRef.current(err?.message || '初始化画板失败');
@@ -1721,6 +1737,12 @@ export const BrushModal: React.FC<Props> = ({
               appliedInitialViewportRef.current = true;
             }
           }
+          savedSnapshotRef.current = JSON.stringify({
+            boardMode: loadedBoardMode,
+            elements: elementsRef.current,
+          });
+          dirtyRef.current = false;
+          setIsDirty(false);
           setLoading(false);
           setCanvasReady(true);
           window.requestAnimationFrame(() => {
@@ -2634,10 +2656,11 @@ export const BrushModal: React.FC<Props> = ({
     setElementCount(elementsRef.current.length);
     syncNextStep();
     syncHistory();
+    syncDirtyFromSnapshot();
     renderCanvas(true);
     renderOverlay();
     renderMinimap();
-  }, [renderCanvas, renderMinimap, renderOverlay, setSelection, syncHistory]);
+  }, [renderCanvas, renderMinimap, renderOverlay, setSelection, syncDirtyFromSnapshot, syncHistory]);
 
   const doRedo = useCallback(() => {
     if (!redoRef.current.length) return;
@@ -2650,10 +2673,11 @@ export const BrushModal: React.FC<Props> = ({
     setElementCount(elementsRef.current.length);
     syncNextStep();
     syncHistory();
+    syncDirtyFromSnapshot();
     renderCanvas(true);
     renderOverlay();
     renderMinimap();
-  }, [renderCanvas, renderMinimap, renderOverlay, setSelection, syncHistory]);
+  }, [renderCanvas, renderMinimap, renderOverlay, setSelection, syncDirtyFromSnapshot, syncHistory]);
 
   const doClear = useCallback(() => {
     if (!elementsRef.current.length) return;
@@ -2700,6 +2724,10 @@ export const BrushModal: React.FC<Props> = ({
         elements: elementsRef.current,
       });
 
+      savedSnapshotRef.current = JSON.stringify({
+        boardMode: boardModeRef.current,
+        elements: elementsRef.current,
+      });
       markDirty(false);
       request.onSaved({
         drawingId: saved.drawing_id,
@@ -2836,8 +2864,22 @@ export const BrushModal: React.FC<Props> = ({
       }
       if (e.key === '[') { stepSize(-1); return; }
       if (e.key === ']') { stepSize(1); return; }
-      if (!mod && !baseImgFileName && k === 'w') { setBoardMode('whiteboard'); markDirty(true); return; }
-      if (!mod && !baseImgFileName && k === 'b') { setBoardMode('blackboard'); markDirty(true); return; }
+      if (!mod && !baseImgFileName && k === 'w') {
+        if (boardModeRef.current !== 'whiteboard') {
+          setBoardMode('whiteboard');
+          boardModeRef.current = 'whiteboard';
+          syncDirtyFromSnapshot('whiteboard');
+        }
+        return;
+      }
+      if (!mod && !baseImgFileName && k === 'b') {
+        if (boardModeRef.current !== 'blackboard') {
+          setBoardMode('blackboard');
+          boardModeRef.current = 'blackboard';
+          syncDirtyFromSnapshot('blackboard');
+        }
+        return;
+      }
       if (e.key === '?' || e.key === '/') { setShowHud((v) => !v); }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -2883,6 +2925,7 @@ export const BrushModal: React.FC<Props> = ({
     resetViewport,
     stepSize,
     markDirty,
+    syncDirtyFromSnapshot,
     applyColorToActive,
     setSelection,
   ]);
@@ -2906,8 +2949,10 @@ export const BrushModal: React.FC<Props> = ({
 
   const cycleBoard = () => {
     if (baseImgFileName) return;
-    setBoardMode((m) => (m === 'blackboard' ? 'whiteboard' : 'blackboard'));
-    markDirty(true);
+    const next: BoardMode = boardModeRef.current === 'blackboard' ? 'whiteboard' : 'blackboard';
+    setBoardMode(next);
+    boardModeRef.current = next;
+    syncDirtyFromSnapshot(next);
   };
 
   const showMinimap =
@@ -3188,6 +3233,18 @@ export const BrushModal: React.FC<Props> = ({
                 <span>{saving ? '保存中…' : '覆盖原图'}</span>
               </button>
             </>
+          ) : request.mode === 'edit-drawing' ? (
+            <button
+              type="button"
+              className={`brush-top-btn ${isDirty ? 'is-save' : 'is-clean'}`}
+              data-role="brush-confirm-btn"
+              disabled={saving || loading || !isDirty}
+              title={isDirty ? '保存当前绘图改动' : '暂无未保存的改动'}
+              onClick={() => void handleSave(true)}
+            >
+              <Check size={13} />
+              <span>{saving ? '保存中…' : isDirty ? '保存更新' : '已保存'}</span>
+            </button>
           ) : (
             <button
               type="button"
@@ -3197,7 +3254,7 @@ export const BrushModal: React.FC<Props> = ({
               onClick={() => void handleSave(true)}
             >
               <Check size={13} />
-              <span>{saving ? '保存中…' : request.mode === 'edit-drawing' ? '保存更新' : '保存插入'}</span>
+              <span>{saving ? '保存中…' : '保存插入'}</span>
             </button>
           )}
 
