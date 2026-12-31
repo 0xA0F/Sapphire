@@ -30,7 +30,6 @@ import {
   pushCustomColor,
 } from '../editor/colorUtils';
 import { ColorMatrixPopover } from './ColorMatrixPopover';
-import { ConfirmModal } from './FolderMoveModal';
 import { modCombo, modShiftCombo } from '../utils/platform';
 import {
   MACBRUSH_COLORS,
@@ -213,7 +212,7 @@ export const BrushModal: React.FC<Props> = ({
   const [spacePanning, setSpacePanning] = useState(false);
   const [isPanning, setIsPanning] = useState(false);
   const [showHud, setShowHud] = useState(false);
-  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+  const [selectedCount, setSelectedCount] = useState(0);
   const [croppingId, setCroppingId] = useState<string | null>(null);
   const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
   const croppingIdRef = useRef<string | null>(null);
@@ -227,6 +226,14 @@ export const BrushModal: React.FC<Props> = ({
     fullRect: { x: number; y: number; w: number; h: number };
   } | null>(null);
   const [saving, setSaving] = useState(false);
+  const [autoSaving, setAutoSaving] = useState(false);
+  const [lastSavedAt, setLastSavedAt] = useState('');
+  const savingRef = useRef(false);
+  const autoSaveTimerRef = useRef<number | null>(null);
+  const pendingCloseAfterSaveRef = useRef(false);
+  const handleSaveRef = useRef<
+    (replaceExisting: boolean, opts?: { closeAfter?: boolean; silent?: boolean }) => Promise<void>
+  >(async () => {});
   const [loading, setLoading] = useState(true);
   const [canvasReady, setCanvasReady] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
@@ -235,6 +242,8 @@ export const BrushModal: React.FC<Props> = ({
   const [historyMeta, setHistoryMeta] = useState({ undo: 0, redo: 0 });
   const [elementCount, setElementCount] = useState(0);
   const [drawingId, setDrawingId] = useState<string | undefined>(request.drawingId);
+  const drawingIdRef = useRef<string | undefined>(request.drawingId);
+  drawingIdRef.current = drawingId;
   const [baseImgFileName, setBaseImgFileName] = useState<string>(request.baseImageFileName || '');
 
   const [inlineInput, setInlineInput] = useState<InlineTextState>({
@@ -1225,14 +1234,50 @@ export const BrushModal: React.FC<Props> = ({
     setHistoryMeta({ undo: undoRef.current.length, redo: redoRef.current.length });
   }, []);
 
+  const clearAutoSaveTimer = useCallback(() => {
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleAutoSave = useCallback(
+    (delayMs = 1200) => {
+      if (request.mode !== 'edit-drawing' || !drawingIdRef.current) return;
+      if (savedSnapshotRef.current === null) return;
+      clearAutoSaveTimer();
+      autoSaveTimerRef.current = window.setTimeout(() => {
+        autoSaveTimerRef.current = null;
+        if (!dirtyRef.current) return;
+        if (dragStateRef.current.isDown || inlineInputRef.current.visible || croppingIdRef.current) {
+          scheduleAutoSave(800);
+          return;
+        }
+        if (savingRef.current) {
+          scheduleAutoSave(600);
+          return;
+        }
+        void handleSaveRef.current(true, { closeAfter: false, silent: true });
+      }, delayMs);
+    },
+    [clearAutoSaveTimer, request.mode]
+  );
+
+  useEffect(() => {
+    return () => {
+      clearAutoSaveTimer();
+    };
+  }, [clearAutoSaveTimer]);
+
   const markDirty = useCallback(
     (next: boolean) => {
       if (dirtyRef.current === next) return;
       dirtyRef.current = next;
       setIsDirty(next);
       onDirtyChange?.(next);
+      if (!next) clearAutoSaveTimer();
     },
-    [onDirtyChange]
+    [clearAutoSaveTimer, onDirtyChange]
   );
 
   const syncDirtyFromSnapshot = useCallback(
@@ -1240,9 +1285,11 @@ export const BrushModal: React.FC<Props> = ({
       if (savedSnapshotRef.current === null) return;
       const curBoard = nextBoardMode ?? boardModeRef.current;
       const snap = JSON.stringify({ boardMode: curBoard, elements: elementsRef.current });
-      markDirty(snap !== savedSnapshotRef.current);
+      const dirty = snap !== savedSnapshotRef.current;
+      markDirty(dirty);
+      if (dirty) scheduleAutoSave();
     },
-    [markDirty]
+    [markDirty, scheduleAutoSave]
   );
 
   const pushUndo = useCallback(() => {
@@ -1251,11 +1298,13 @@ export const BrushModal: React.FC<Props> = ({
     redoRef.current = [];
     syncHistory();
     markDirty(true);
-  }, [syncHistory, markDirty]);
+    scheduleAutoSave();
+  }, [syncHistory, markDirty, scheduleAutoSave]);
 
   const setSelection = useCallback((ids: Iterable<string>) => {
     const next = new Set(ids);
     selectedIdsRef.current = next;
+    setSelectedCount(next.size);
     if (next.size === 1) {
       const lone = Array.from(next)[0];
       selectedIdRef.current = lone;
@@ -2630,6 +2679,7 @@ export const BrushModal: React.FC<Props> = ({
     renderCanvas(true);
     renderOverlay();
     renderMinimap();
+    if (dirtyRef.current) scheduleAutoSave();
   };
 
   const syncNextStep = () => {
@@ -2673,70 +2723,119 @@ export const BrushModal: React.FC<Props> = ({
     renderMinimap();
   }, [renderCanvas, renderMinimap, renderOverlay, setSelection, syncDirtyFromSnapshot, syncHistory]);
 
-  const doClear = useCallback(() => {
-    if (!elementsRef.current.length) return;
+  const deleteSelected = useCallback(() => {
+    if (selectedIdsRef.current.size === 0) return;
+    const delIds = new Set(selectedIdsRef.current);
     pushUndo();
-    elementsRef.current = [];
-    setElementCount(0);
+    elementsRef.current = elementsRef.current.filter((el) => !delIds.has(el.id));
+    for (const id of delIds) detachBindingsTo(id);
     setSelection([]);
-    lassoRef.current = null;
-    hoveredIdRef.current = null;
-    nextStepRef.current = 1;
+    setElementCount(elementsRef.current.length);
+    syncNextStep();
     renderCanvas(true);
     renderOverlay();
     renderMinimap();
-    onToast(`已清空画布（按 ${modCombo('Z')} 可撤销）`);
-  }, [pushUndo, renderCanvas, renderMinimap, renderOverlay, onToast, setSelection]);
+  }, [detachBindingsTo, pushUndo, renderCanvas, renderMinimap, renderOverlay, setSelection]);
 
-  const handleSave = async (replaceExisting: boolean) => {
-    if (inlineInputRef.current.visible) commitInlineText();
-    if (croppingIdRef.current) {
-      croppingIdRef.current = null;
-      setCroppingId(null);
+  const handleSave = async (
+    replaceExisting: boolean,
+    opts?: { closeAfter?: boolean; silent?: boolean }
+  ) => {
+    const closeAfter = opts?.closeAfter ?? true;
+    const silent = opts?.silent ?? false;
+    if (savingRef.current) {
+      if (closeAfter) pendingCloseAfterSaveRef.current = true;
+      return;
     }
-    setSaving(true);
+    if (!silent) {
+      if (inlineInputRef.current.visible) commitInlineText();
+      if (croppingIdRef.current) {
+        croppingIdRef.current = null;
+        setCroppingId(null);
+      }
+    }
+    clearAutoSaveTimer();
+    const snapshotAtStart = JSON.stringify({
+      boardMode: boardModeRef.current,
+      elements: elementsRef.current,
+    });
+    const elementsAtStart = JSON.parse(JSON.stringify(elementsRef.current));
+    const boardAtStart = boardModeRef.current;
+    savingRef.current = true;
+    if (silent) setAutoSaving(true);
+    else setSaving(true);
     try {
       await Promise.all(
-        elementsRef.current
-          .filter((el) => el.type === 'image' && el.imageFileName)
-          .map((el) => ensureCanvasImageLoaded(el.imageFileName!))
+        elementsAtStart
+          .filter((el: BrushElement) => el.type === 'image' && el.imageFileName)
+          .map((el: BrushElement) => ensureCanvasImageLoaded(el.imageFileName!))
       );
       const exportCanvas = renderExportCanvas();
       const dataUrl = exportCanvas.toDataURL('image/png');
       if (!dataUrl || !dataUrl.startsWith('data:image/png;base64,') || dataUrl.length < 100) {
         throw new Error('画布导出失败（图片数据为空），请检查绘制范围后重试');
       }
-      const useDrawingId = replaceExisting && request.mode === 'edit-drawing' ? drawingId : undefined;
+      const useDrawingId =
+        replaceExisting && request.mode === 'edit-drawing' ? drawingIdRef.current : undefined;
       const saved = await api.saveDrawing({
         drawing_id: useDrawingId,
         note_id: request.noteId || '',
         png_base64: dataUrl,
         base_image_file_name: baseImgFileName,
-        board_mode: boardMode,
+        board_mode: boardAtStart,
         canvas_width: canvasSize.w,
         canvas_height: canvasSize.h,
-        elements: elementsRef.current,
+        elements: elementsAtStart,
       });
 
-      savedSnapshotRef.current = JSON.stringify({
+      savedSnapshotRef.current = snapshotAtStart;
+      const now = new Date();
+      const hh = String(now.getHours()).padStart(2, '0');
+      const mm = String(now.getMinutes()).padStart(2, '0');
+      const ss = String(now.getSeconds()).padStart(2, '0');
+      setLastSavedAt(`${hh}:${mm}:${ss}`);
+
+      const currentSnapshot = JSON.stringify({
         boardMode: boardModeRef.current,
         elements: elementsRef.current,
       });
-      markDirty(false);
+      if (currentSnapshot === snapshotAtStart) {
+        markDirty(false);
+      } else {
+        markDirty(true);
+        scheduleAutoSave(900);
+      }
+
       request.onSaved({
         drawingId: saved.drawing_id,
         pngFileName: saved.png_file_name,
         url: saved.url,
         replaceExisting,
       });
-      onToast(request.mode === 'edit-drawing' ? '绘图已更新！' : '已插入笔记（双击可继续编辑）');
-      onClose();
+
+      if (!silent) {
+        if (request.mode === 'edit-drawing') {
+          onToast(closeAfter ? '已保存并关闭' : '绘图已保存');
+        } else {
+          onToast('已插入笔记（双击可继续编辑）');
+        }
+      }
+
+      const shouldClose = closeAfter || pendingCloseAfterSaveRef.current;
+      pendingCloseAfterSaveRef.current = false;
+      if (shouldClose) {
+        onClose();
+      }
     } catch (err: any) {
+      pendingCloseAfterSaveRef.current = false;
       onToast(`保存绘图失败：${err?.message || '未知错误'}`);
     } finally {
+      savingRef.current = false;
+      setAutoSaving(false);
       setSaving(false);
     }
   };
+  handleSaveRef.current = handleSave;
 
   const handleExportLocalPng = async () => {
     await Promise.all(
@@ -2811,15 +2910,7 @@ export const BrushModal: React.FC<Props> = ({
       if (e.key === 'Backspace' || e.key === 'Delete') {
         if (selectedIdsRef.current.size > 0) {
           e.preventDefault();
-          const delIds = new Set(selectedIdsRef.current);
-          pushUndo();
-          elementsRef.current = elementsRef.current.filter((el) => !delIds.has(el.id));
-          for (const id of delIds) detachBindingsTo(id);
-          setSelection([]);
-          setElementCount(elementsRef.current.length);
-          renderCanvas(true);
-          renderOverlay();
-          renderMinimap();
+          deleteSelected();
         }
         return;
       }
@@ -2874,6 +2965,13 @@ export const BrushModal: React.FC<Props> = ({
         }
         return;
       }
+      if (mod && !e.shiftKey && k === 's') {
+        if (request.mode === 'edit-drawing') {
+          e.preventDefault();
+          void handleSaveRef.current(true, { closeAfter: false, silent: false });
+        }
+        return;
+      }
       if (e.key === '?' || e.key === '/') { setShowHud((v) => !v); }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -2911,6 +3009,7 @@ export const BrushModal: React.FC<Props> = ({
     showHud,
     doUndo,
     doRedo,
+    deleteSelected,
     pushUndo,
     renderCanvas,
     renderOverlay,
@@ -3000,12 +3099,20 @@ export const BrushModal: React.FC<Props> = ({
           <span className="brush-dim">
             {canvasSize.w} × {canvasSize.h}
           </span>
-          {isDirty && (
+          {autoSaving || saving ? (
+            <span className="brush-status-pill is-saving" data-role="brush-saving-pill">
+              保存中…
+            </span>
+          ) : isDirty ? (
             <span className="brush-dirty-pill" data-role="brush-dirty-pill">
               <span className="brush-dirty-dot" aria-hidden="true" />
               未保存
             </span>
-          )}
+          ) : request.mode === 'edit-drawing' && lastSavedAt ? (
+            <span className="brush-status-pill is-saved" data-role="brush-saved-pill">
+              已自动保存 {lastSavedAt}
+            </span>
+          ) : null}
         </div>
 
         {/* Unified Single-Row Top Toolbar Dock (zero wasted black strip) */}
@@ -3132,12 +3239,14 @@ export const BrushModal: React.FC<Props> = ({
               <button
                 type="button"
                 className="dock-tool is-danger"
-                data-role="brush-clear-btn"
-                title={elementCount > 0 ? '清空画板（会弹出确认）' : '画板暂无内容'}
-                disabled={elementCount === 0}
-                onClick={() => {
-                  if (elementsRef.current.length > 0) setConfirmClearOpen(true);
-                }}
+                data-role="brush-delete-btn"
+                title={
+                  selectedCount > 0
+                    ? `删除选中元素（共 ${selectedCount} 项 · Delete / Backspace）`
+                    : '请先用选择工具 (V) 选中要删除的元素'
+                }
+                disabled={selectedCount === 0}
+                onClick={deleteSelected}
               >
                 <Trash2 size={15} />
               </button>
@@ -3207,12 +3316,22 @@ export const BrushModal: React.FC<Props> = ({
               type="button"
               className={`brush-top-btn ${isDirty ? 'is-save' : 'is-clean'}`}
               data-role="brush-confirm-btn"
-              disabled={saving || loading || !isDirty}
-              title={isDirty ? '保存当前绘图改动' : '暂无未保存的改动'}
-              onClick={() => void handleSave(true)}
+              disabled={saving || loading}
+              title={
+                isDirty
+                  ? '立即保存当前改动并关闭画板'
+                  : '改动已自动保存，点击关闭画板'
+              }
+              onClick={() => {
+                if (isDirty) {
+                  void handleSave(true, { closeAfter: true, silent: false });
+                } else {
+                  onClose();
+                }
+              }}
             >
               <Check size={13} />
-              <span>{saving ? '保存中…' : isDirty ? '保存更新' : '已保存'}</span>
+              <span>{saving ? '保存中…' : isDirty ? '保存并关闭' : '完成'}</span>
             </button>
           ) : (
             <button
@@ -3493,20 +3612,6 @@ export const BrushModal: React.FC<Props> = ({
           </div>
         )}
       </div>
-
-      {confirmClearOpen && (
-        <ConfirmModal
-          title="清空当前画板？"
-          message={`当前画板上的全部绘制内容（共 ${elementCount} 项）将被清空。\n清空后仍可使用 ${modCombo('Z')} 撤销恢复。`}
-          confirmText="确认清空"
-          danger
-          onCancel={() => setConfirmClearOpen(false)}
-          onConfirm={() => {
-            setConfirmClearOpen(false);
-            doClear();
-          }}
-        />
-      )}
 
       {/* Brush Color Matrix Popover */}
       {brushColorOpen && (
