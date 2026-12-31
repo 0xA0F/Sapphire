@@ -2963,6 +2963,143 @@ export const BrushModal: React.FC<Props> = ({
           )}
         </div>
 
+        {/* Unified Single-Row Top Toolbar Dock (zero wasted black strip) */}
+        <div className="brush-dock-inline">
+          <div className="brush-dock">
+            <div className="dock-group">
+              {TOOLS.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  className={`dock-tool${tool === t.id ? ' active' : ''}`}
+                  title={`${t.name} (${t.key})`}
+                  onClick={() => setTool(t.id)}
+                >
+                  <svg viewBox="0 0 24 24" dangerouslySetInnerHTML={{ __html: t.svg }} />
+                </button>
+              ))}
+            </div>
+
+            <span className="dock-sep" />
+
+            <div className="dock-group">
+              {MACBRUSH_COLORS.map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  className={`dock-color${c.rainbow ? ' rainbow' : ''}${c.hex === '#fbfbfd' ? ' is-light' : ''}${!useCustomColor && colorIdx === c.id ? ' active' : ''}`}
+                  style={!c.rainbow ? { background: c.hex } : undefined}
+                  title={`${c.name} (${c.key})`}
+                  onClick={() => {
+                    setUseCustomColor(false);
+                    setColorIdx(c.id);
+                    setBrushColorOpen(false);
+                    applyColorToActive(c.hex, c.rainbow);
+                  }}
+                />
+              ))}
+              <button
+                ref={brushColorBtnRef}
+                type="button"
+                className={`dock-palette-btn${useCustomColor || brushColorOpen ? ' active' : ''}`}
+                data-role="brush-color-matrix-btn"
+                title="更多画笔颜色（色板矩阵）"
+                onClick={() => {
+                  if (!brushColorOpen && brushColorBtnRef.current) {
+                    const r = brushColorBtnRef.current.getBoundingClientRect();
+                    const left = Math.max(
+                      12,
+                      Math.min(window.innerWidth - 292, Math.round(r.left + r.width / 2 - 140))
+                    );
+                    const top = Math.round(r.bottom + 8);
+                    setBrushPickerPos({ left, top });
+                  }
+                  setBrushColorOpen((v) => !v);
+                }}
+              >
+                <Palette size={14} />
+                <span
+                  className="dock-palette-swatch"
+                  style={{ background: useCustomColor ? customHex : activeDotColor }}
+                />
+              </button>
+            </div>
+
+            <span className="dock-sep" />
+
+            <div className="dock-group dock-stroke-styles" role="group" aria-label="线条样式">
+              {(
+                [
+                  { id: 'solid', name: '实线', svg: '<line x1="3" y1="12" x2="21" y2="12" stroke-width="2.2"/>' },
+                  { id: 'dashed', name: '虚线', svg: '<line x1="3" y1="12" x2="21" y2="12" stroke-width="2.2" stroke-dasharray="4.5 3"/>' },
+                  { id: 'dotted', name: '点线', svg: '<line x1="4" y1="12" x2="20" y2="12" stroke-width="2.6" stroke-linecap="round" stroke-dasharray="0.5 4.8"/>' },
+                ] as { id: BrushStrokeStyle; name: string; svg: string }[]
+              ).map((st) => (
+                <button
+                  key={st.id}
+                  type="button"
+                  className={`dock-tool is-stroke-style${strokeStyle === st.id ? ' active' : ''}`}
+                  data-stroke-style={st.id}
+                  title={`线条样式：${st.name}`}
+                  onClick={() => applyStrokeStyleToActive(st.id)}
+                >
+                  <svg viewBox="0 0 24 24" dangerouslySetInnerHTML={{ __html: st.svg }} />
+                </button>
+              ))}
+            </div>
+
+            <span className="dock-sep" />
+
+            <div className="dock-group">
+              {!baseImgFileName && (
+                <button
+                  type="button"
+                  className="dock-tool"
+                  data-role="brush-board-toggle"
+                  title={
+                    boardMode === 'blackboard'
+                      ? '当前黑板点阵 · 点击切换白板 (W)'
+                      : '当前白板点阵 · 点击切换黑板 (B)'
+                  }
+                  onClick={cycleBoard}
+                >
+                  {boardMode === 'blackboard' ? <Sun size={15} /> : <Moon size={15} />}
+                </button>
+              )}
+              <button
+                type="button"
+                className="dock-tool"
+                title={`撤销 (${modCombo('Z')})`}
+                disabled={historyMeta.undo === 0}
+                onClick={doUndo}
+              >
+                <Undo2 size={15} />
+              </button>
+              <button
+                type="button"
+                className="dock-tool"
+                title={`重做 (${modShiftCombo('Z')})`}
+                disabled={historyMeta.redo === 0}
+                onClick={doRedo}
+              >
+                <Redo2 size={15} />
+              </button>
+              <button
+                type="button"
+                className="dock-tool is-danger"
+                data-role="brush-clear-btn"
+                title={elementCount > 0 ? '清空画板（会弹出确认）' : '画板暂无内容'}
+                disabled={elementCount === 0}
+                onClick={() => {
+                  if (elementsRef.current.length > 0) setConfirmClearOpen(true);
+                }}
+              >
+                <Trash2 size={15} />
+              </button>
+            </div>
+          </div>
+        </div>
+
         <div className="brush-top-actions">
           <div className="brush-zoom-group" aria-label="画布缩放">
             <button
@@ -3068,143 +3205,6 @@ export const BrushModal: React.FC<Props> = ({
             <X size={15} />
           </button>
         </div>
-      </div>
-
-      {/* Dedicated Slim Top Toolbar Bar (never overlaps canvas) */}
-      <div className="brush-dock-bar">
-        <div className="brush-dock">
-        <div className="dock-group">
-          {TOOLS.map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              className={`dock-tool${tool === t.id ? ' active' : ''}`}
-              title={`${t.name} (${t.key})`}
-              onClick={() => setTool(t.id)}
-            >
-              <svg viewBox="0 0 24 24" dangerouslySetInnerHTML={{ __html: t.svg }} />
-            </button>
-          ))}
-        </div>
-
-        <span className="dock-sep" />
-
-        <div className="dock-group">
-          {MACBRUSH_COLORS.map((c) => (
-            <button
-              key={c.id}
-              type="button"
-              className={`dock-color${c.rainbow ? ' rainbow' : ''}${c.hex === '#fbfbfd' ? ' is-light' : ''}${!useCustomColor && colorIdx === c.id ? ' active' : ''}`}
-              style={!c.rainbow ? { background: c.hex } : undefined}
-              title={`${c.name} (${c.key})`}
-              onClick={() => {
-                setUseCustomColor(false);
-                setColorIdx(c.id);
-                setBrushColorOpen(false);
-                applyColorToActive(c.hex, c.rainbow);
-              }}
-            />
-          ))}
-          <button
-            ref={brushColorBtnRef}
-            type="button"
-            className={`dock-palette-btn${useCustomColor || brushColorOpen ? ' active' : ''}`}
-            data-role="brush-color-matrix-btn"
-            title="更多画笔颜色（色板矩阵）"
-            onClick={() => {
-              if (!brushColorOpen && brushColorBtnRef.current) {
-                const r = brushColorBtnRef.current.getBoundingClientRect();
-                const left = Math.max(
-                  12,
-                  Math.min(window.innerWidth - 292, Math.round(r.left + r.width / 2 - 140))
-                );
-                const top = Math.round(r.bottom + 8);
-                setBrushPickerPos({ left, top });
-              }
-              setBrushColorOpen((v) => !v);
-            }}
-          >
-            <Palette size={14} />
-            <span
-              className="dock-palette-swatch"
-              style={{ background: useCustomColor ? customHex : activeDotColor }}
-            />
-          </button>
-        </div>
-
-        <span className="dock-sep" />
-
-        <div className="dock-group dock-stroke-styles" role="group" aria-label="线条样式">
-          {(
-            [
-              { id: 'solid', name: '实线', svg: '<line x1="3" y1="12" x2="21" y2="12" stroke-width="2.2"/>' },
-              { id: 'dashed', name: '虚线', svg: '<line x1="3" y1="12" x2="21" y2="12" stroke-width="2.2" stroke-dasharray="4.5 3"/>' },
-              { id: 'dotted', name: '点线', svg: '<line x1="4" y1="12" x2="20" y2="12" stroke-width="2.6" stroke-linecap="round" stroke-dasharray="0.5 4.8"/>' },
-            ] as { id: BrushStrokeStyle; name: string; svg: string }[]
-          ).map((st) => (
-            <button
-              key={st.id}
-              type="button"
-              className={`dock-tool is-stroke-style${strokeStyle === st.id ? ' active' : ''}`}
-              data-stroke-style={st.id}
-              title={`线条样式：${st.name}`}
-              onClick={() => applyStrokeStyleToActive(st.id)}
-            >
-              <svg viewBox="0 0 24 24" dangerouslySetInnerHTML={{ __html: st.svg }} />
-            </button>
-          ))}
-        </div>
-
-        <span className="dock-sep" />
-
-        <div className="dock-group">
-          {!baseImgFileName && (
-            <button
-              type="button"
-              className="dock-tool"
-              data-role="brush-board-toggle"
-              title={
-                boardMode === 'blackboard'
-                  ? '当前黑板点阵 · 点击切换白板 (W)'
-                  : '当前白板点阵 · 点击切换黑板 (B)'
-              }
-              onClick={cycleBoard}
-            >
-              {boardMode === 'blackboard' ? <Sun size={15} /> : <Moon size={15} />}
-            </button>
-          )}
-          <button
-            type="button"
-            className="dock-tool"
-            title={`撤销 (${modCombo('Z')})`}
-            disabled={historyMeta.undo === 0}
-            onClick={doUndo}
-          >
-            <Undo2 size={15} />
-          </button>
-          <button
-            type="button"
-            className="dock-tool"
-            title={`重做 (${modShiftCombo('Z')})`}
-            disabled={historyMeta.redo === 0}
-            onClick={doRedo}
-          >
-            <Redo2 size={15} />
-          </button>
-          <button
-            type="button"
-            className="dock-tool is-danger"
-            data-role="brush-clear-btn"
-            title={elementCount > 0 ? '清空画板（会弹出确认）' : '画板暂无内容'}
-            disabled={elementCount === 0}
-            onClick={() => {
-              if (elementsRef.current.length > 0) setConfirmClearOpen(true);
-            }}
-          >
-            <Trash2 size={15} />
-          </button>
-        </div>
-      </div>
       </div>
 
       {/* Main Canvas Stage (MacBrush scroll-to-resize + ⌘/pinch zoom + Space/Right drag pan) */}

@@ -5309,11 +5309,11 @@ body.is-sidebar-dragging * {
 }
 .brush-topbar {
   flex-shrink: 0;
-  height: 40px;
+  height: 44px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   padding: 0 12px 0 14px;
   border-bottom: 1px solid #262c38;
   background: #171b22;
@@ -5322,7 +5322,20 @@ body.is-sidebar-dragging * {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
   min-width: 0;
+}
+.brush-dock-inline {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+@media (max-width: 1320px) {
+  .brush-title-group .brush-dim {
+    display: none;
+  }
 }
 .brush-title {
   font-size: 13px;
@@ -5656,8 +5669,8 @@ body.is-sidebar-dragging * {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 8px;
+  gap: 5px;
+  padding: 3px 6px;
   border-radius: 10px;
   background: #eaeff6;
   border: 1px solid #d4dce8;
@@ -5665,6 +5678,10 @@ body.is-sidebar-dragging * {
   color: #191c22;
   max-width: 100%;
   overflow-x: auto;
+  scrollbar-width: none;
+}
+.brush-dock::-webkit-scrollbar {
+  display: none;
 }
 .dock-group {
   display: flex;
