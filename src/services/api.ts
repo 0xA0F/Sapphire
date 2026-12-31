@@ -11,6 +11,7 @@ import type {
   Note,
   NoteSummary,
   OpenMdResult,
+  ScratchpadState,
   StorageChangeResult,
   StorageInfo,
   SyncConfig,
@@ -237,6 +238,19 @@ export const api = {
     request<ImageUploadResult>('/api/md/import-asset', {
       method: 'POST',
       body: JSON.stringify({ baseDir, relPath, ownerId, fallbackSearch }),
+    }),
+
+  // Scratchpad (Quick Floating Notes)
+  getScratchpad: () => request<ScratchpadState>('/api/scratchpad'),
+  saveScratchpad: (payload: Partial<ScratchpadState>) =>
+    request<ScratchpadState>('/api/scratchpad', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  promoteScratchpad: (payload: { content: string; title?: string }) =>
+    request<Note>('/api/scratchpad/promote', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   // Export assets helper (browser fallback)

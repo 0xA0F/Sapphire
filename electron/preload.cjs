@@ -44,6 +44,22 @@ contextBridge.exposeInMainWorld('desktopBridge', {
     ipcRenderer.on('sync:updated', listener);
     return () => ipcRenderer.removeListener('sync:updated', listener);
   },
+  hideScratchpad: () => ipcRenderer.invoke('notebook:hideScratchpad'),
+  setScratchpadPinned: (pinned) => ipcRenderer.invoke('notebook:setScratchpadPinned', Boolean(pinned)),
+  openNoteInMain: (noteId) => ipcRenderer.invoke('notebook:openNoteInMain', noteId),
+  showMainWindow: () => ipcRenderer.invoke('notebook:showMainWindow'),
+  onScratchpadShown: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const listener = () => cb();
+    ipcRenderer.on('scratchpad:shown', listener);
+    return () => ipcRenderer.removeListener('scratchpad:shown', listener);
+  },
+  onScratchpadPromoted: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const listener = (_e, noteId) => cb(String(noteId || ''));
+    ipcRenderer.on('scratchpad:promoted', listener);
+    return () => ipcRenderer.removeListener('scratchpad:promoted', listener);
+  },
   dockPopOutWindow: (payload) => ipcRenderer.invoke('notebook:dockPopOutWindow', payload),
   nativeUndo: () => ipcRenderer.invoke('notebook:nativeUndo'),
   nativeRedo: () => ipcRenderer.invoke('notebook:nativeRedo'),

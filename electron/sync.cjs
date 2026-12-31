@@ -9,6 +9,7 @@ const https = require('node:https');
 const IGNORED_EXACT = new Set([
   '.sapphire/local-ui.json',
   '.sapphire/local-sync.json',
+  '.sapphire/scratchpad.json',
   '.DS_Store',
   'Thumbs.db',
   'desktop.ini',

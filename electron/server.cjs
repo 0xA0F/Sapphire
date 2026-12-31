@@ -450,6 +450,25 @@ function createNotebookServer(dbOrController, distDir) {
         return;
       }
 
+      // ===== Scratchpad (Quick Floating Notes) =====
+      if (pathname === '/api/scratchpad' && req.method === 'GET') {
+        return sendJson(res, 200, db.getScratchpad());
+      }
+      if (pathname === '/api/scratchpad' && req.method === 'PUT') {
+        const body = await readJsonBody(req);
+        const out = db.saveScratchpad(body);
+        return sendJson(res, 200, out);
+      }
+      if (pathname === '/api/scratchpad/promote' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const out = db.promoteScratchpadNote({
+          content: body?.content || '',
+          title: body?.title || '',
+        });
+        triggerSync(2500);
+        return sendJson(res, 200, out);
+      }
+
       // ===== Drawings (MacBrush Vector Studio) =====
       if (pathname === '/api/drawings' && req.method === 'POST') {
         const body = await readJsonBody(req);

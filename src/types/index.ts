@@ -254,6 +254,19 @@ export interface BrushModalRequest {
   }) => void;
 }
 
+export interface ScratchpadNote {
+  id: string;
+  content: string;
+  updatedAt: string;
+}
+
+export interface ScratchpadState {
+  activeId: string;
+  pinned: boolean;
+  notes: ScratchpadNote[];
+  updatedAt: string;
+}
+
 export interface SyncConfig {
   enabled: boolean;
   serverUrl: string;
@@ -383,6 +396,12 @@ export interface DesktopBridge {
     cb: (data: any) => void
   ) => () => void;
   onSyncUpdated?: (cb: (summary: any) => void) => () => void;
+  hideScratchpad?: () => Promise<{ ok: boolean }>;
+  setScratchpadPinned?: (pinned: boolean) => Promise<{ ok: boolean; pinned: boolean }>;
+  openNoteInMain?: (noteId: string) => Promise<{ ok: boolean }>;
+  showMainWindow?: () => Promise<{ ok: boolean }>;
+  onScratchpadShown?: (cb: () => void) => () => void;
+  onScratchpadPromoted?: (cb: (noteId: string) => void) => () => void;
   dockPopOutWindow?: (payload: {
     noteId?: string;
     drawingId?: string;

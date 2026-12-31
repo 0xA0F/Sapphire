@@ -2,18 +2,35 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, screen, shell } = require('electron');
+const {
+  app,
+  BrowserWindow,
+  dialog,
+  globalShortcut,
+  ipcMain,
+  Menu,
+  nativeImage,
+  nativeTheme,
+  screen,
+  shell,
+  Tray,
+} = require('electron');
 const { VaultStore, ALLOWED_IMAGE_EXT, MIME_MAP } = require('./vault.cjs');
 const { createNotebookServer, listenWithFallback } = require('./server.cjs');
 const { SyncManager } = require('./sync.cjs');
 const { BlogManager } = require('./blog.cjs');
 
 let mainWindow = null;
+let scratchpadWindow = null;
+let tray = null;
+let isQuitting = false;
+let scratchpadHasUserMoved = false;
 let server = null;
 let notebookDb = null;
 let syncManager = null;
 let blogManager = null;
 let activePort = 8899;
+const SCRATCHPAD_SHORTCUT = 'Alt+Shift+N';
 
 function getDefaultDataDir() {
   return path.join(app.getPath('userData'), 'data');
@@ -595,6 +612,47 @@ function registerIpc() {
       return { ok: true };
     }
     return { ok: false };
+  });
+
+  ipcMain.handle('notebook:hideScratchpad', () => {
+    if (scratchpadWindow && !scratchpadWindow.isDestroyed()) {
+      scratchpadWindow.hide();
+    }
+    return { ok: true };
+  });
+
+  ipcMain.handle('notebook:setScratchpadPinned', (_evt, pinned) => {
+    const next = Boolean(pinned);
+    if (scratchpadWindow && !scratchpadWindow.isDestroyed()) {
+      scratchpadWindow.setAlwaysOnTop(next, 'floating');
+    }
+    return { ok: true, pinned: next };
+  });
+
+  ipcMain.handle('notebook:showMainWindow', async () => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      await createWindow();
+    } else {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+    return { ok: true };
+  });
+
+  ipcMain.handle('notebook:openNoteInMain', async (_evt, noteId) => {
+    const id = String(noteId || '');
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      await createWindow();
+    } else {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+    if (mainWindow && !mainWindow.isDestroyed() && id) {
+      mainWindow.webContents.send('scratchpad:promoted', id);
+    }
+    return { ok: true };
   });
 
   ipcMain.handle('notebook:dockPopOutWindow', async (evt, payload) => {
@@ -1221,6 +1279,153 @@ if (!gotSingleInstanceLock) {
     mainWindow.focus();
   });
 
+  app.on('before-quit', () => {
+    isQuitting = true;
+  });
+
+  const getScratchpadBg = () => {
+    try {
+      const s = notebookDb ? notebookDb.getSettings() : {};
+      const t = s.theme || 'system';
+      const dark = t === 'system' ? nativeTheme.shouldUseDarkColors : String(t).includes('dark') || ['nord', 'catppuccin', 'rose-pine', 'midnight', 'tokyo-night', 'dracula', 'monokai'].includes(t);
+      return dark ? '#1a1d24' : '#f8fafc';
+    } catch {
+      return '#1a1d24';
+    }
+  };
+
+  const positionScratchpadWindow = (fromTray) => {
+    if (!scratchpadWindow || scratchpadWindow.isDestroyed()) return;
+    const pb = scratchpadWindow.getBounds();
+    if (!fromTray && scratchpadHasUserMoved) return;
+    if (fromTray && tray && !tray.isDestroyed()) {
+      const tb = tray.getBounds();
+      const display = screen.getDisplayNearestPoint({ x: Math.round(tb.x + tb.width / 2), y: Math.round(tb.y) });
+      const wa = display.workArea;
+      const x = Math.max(wa.x + 8, Math.min(wa.x + wa.width - pb.width - 8, Math.round(tb.x + tb.width / 2 - pb.width / 2)));
+      const y = Math.max(wa.y + 6, Math.round(tb.y + tb.height + 6));
+      scratchpadWindow.setPosition(x, y, false);
+      scratchpadHasUserMoved = false;
+      return;
+    }
+    const cursor = screen.getCursorScreenPoint();
+    const display = screen.getDisplayNearestPoint(cursor);
+    const wa = display.workArea;
+    const x = Math.max(wa.x + 12, Math.min(wa.x + wa.width - pb.width - 12, Math.round(wa.x + wa.width - pb.width - 28)));
+    const y = Math.max(wa.y + 12, Math.round(wa.y + 36));
+    scratchpadWindow.setPosition(x, y, false);
+  };
+
+  const ensureScratchpadWindow = async () => {
+    if (scratchpadWindow && !scratchpadWindow.isDestroyed()) return scratchpadWindow;
+    const base =
+      process.env.ELECTRON_DEV === '1'
+        ? 'http://localhost:5173'
+        : `http://127.0.0.1:${activePort}`;
+    let initialPinned = true;
+    try {
+      initialPinned = notebookDb ? notebookDb.getScratchpad().pinned !== false : true;
+    } catch {
+      initialPinned = true;
+    }
+    scratchpadWindow = new BrowserWindow({
+      width: 440,
+      height: 380,
+      minWidth: 320,
+      minHeight: 220,
+      show: false,
+      frame: false,
+      titleBarStyle: 'hidden',
+      resizable: true,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      skipTaskbar: true,
+      hasShadow: true,
+      roundedCorners: true,
+      alwaysOnTop: initialPinned,
+      backgroundColor: getScratchpadBg(),
+      webPreferences: {
+        preload: path.join(__dirname, 'preload.cjs'),
+        contextIsolation: true,
+        nodeIntegration: false,
+        spellcheck: false,
+      },
+    });
+    if (initialPinned && process.platform === 'darwin') {
+      scratchpadWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    }
+    scratchpadWindow.on('move', () => {
+      if (scratchpadWindow && scratchpadWindow.isVisible()) {
+        scratchpadHasUserMoved = true;
+      }
+    });
+    scratchpadWindow.on('close', (e) => {
+      if (!isQuitting) {
+        e.preventDefault();
+        scratchpadWindow.hide();
+      }
+    });
+    scratchpadWindow.on('closed', () => {
+      scratchpadWindow = null;
+    });
+    await scratchpadWindow.loadURL(`${base}/?scratchpad=1`);
+    return scratchpadWindow;
+  };
+
+  const toggleScratchpad = async (fromTray = false) => {
+    const win = await ensureScratchpadWindow();
+    if (!win || win.isDestroyed()) return;
+    if (win.isVisible() && win.isFocused()) {
+      win.hide();
+      return;
+    }
+    if (!win.isVisible() || fromTray) {
+      positionScratchpadWindow(fromTray);
+    }
+    win.show();
+    win.focus();
+    win.webContents.send('scratchpad:shown');
+  };
+
+  const setupTray = () => {
+    if (tray && !tray.isDestroyed()) return;
+    const tplPath = path.join(__dirname, 'assets', 'trayTemplate.png');
+    let icon = nativeImage.createFromPath(tplPath);
+    if (process.platform === 'darwin') {
+      icon.setTemplateImage(true);
+    }
+    tray = new Tray(icon);
+    tray.setToolTip(`Sapphire 随手记 (${process.platform === 'darwin' ? '⌥⇧N' : 'Alt+Shift+N'})`);
+    const contextMenu = Menu.buildFromTemplate([
+      {
+        label: '随手记',
+        accelerator: SCRATCHPAD_SHORTCUT,
+        click: () => void toggleScratchpad(true),
+      },
+      {
+        label: '显示主窗口',
+        click: () => {
+          if (!mainWindow || mainWindow.isDestroyed()) {
+            void createWindow();
+          } else {
+            if (mainWindow.isMinimized()) mainWindow.restore();
+            mainWindow.show();
+            mainWindow.focus();
+          }
+        },
+      },
+      { type: 'separator' },
+      { label: '退出 Sapphire', click: () => app.quit() },
+    ]);
+    tray.on('click', () => {
+      void toggleScratchpad(true);
+    });
+    tray.on('right-click', () => {
+      tray.popUpContextMenu(contextMenu);
+    });
+  };
+
   app.whenReady().then(async () => {
     if (process.platform === 'darwin' && app.dock) {
       app.dock.setIcon(path.join(__dirname, 'assets', 'sapphire-icon-mac.png'));
@@ -1235,6 +1440,9 @@ if (!gotSingleInstanceLock) {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('sync:updated', summary);
         }
+        if (scratchpadWindow && !scratchpadWindow.isDestroyed()) {
+          scratchpadWindow.webContents.send('sync:updated', summary);
+        }
       },
     });
     const storageController = buildStorageController();
@@ -1245,10 +1453,31 @@ if (!gotSingleInstanceLock) {
 
     registerIpc();
     await createWindow();
+    setupTray();
+    try {
+      const ok = globalShortcut.register(SCRATCHPAD_SHORTCUT, () => {
+        void toggleScratchpad(false);
+      });
+      if (!ok) {
+        console.warn(`[Sapphire] Failed to register global shortcut ${SCRATCHPAD_SHORTCUT}`);
+      }
+    } catch (err) {
+      console.warn('[Sapphire] Global shortcut error:', err);
+    }
+    // Pre-warm scratchpad window lazily so first hotkey press pops instantaneously
+    setTimeout(() => {
+      void ensureScratchpadWindow().catch(() => {});
+    }, 900);
     syncManager.start();
 
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        void createWindow();
+      } else {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+      }
     });
   }).catch((err) => {
     console.error('[Sapphire] Failed to start:', err);
@@ -1263,6 +1492,28 @@ app.on('window-all-closed', () => {
 });
 
 app.on('will-quit', () => {
+  isQuitting = true;
+  try {
+    globalShortcut.unregisterAll();
+  } catch {
+    // ignore
+  }
+  if (tray) {
+    try {
+      tray.destroy();
+    } catch {
+      // ignore
+    }
+    tray = null;
+  }
+  if (scratchpadWindow) {
+    try {
+      scratchpadWindow.destroy();
+    } catch {
+      // ignore
+    }
+    scratchpadWindow = null;
+  }
   if (syncManager) {
     try {
       syncManager.stop();

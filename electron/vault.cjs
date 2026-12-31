@@ -224,6 +224,7 @@ class VaultStore {
     this.settingsFile = path.join(this.metaDir, 'settings.json');
     this.localUiFile = path.join(this.metaDir, 'local-ui.json');
     this.foldersFile = path.join(this.metaDir, 'folders.json');
+    this.scratchpadFile = path.join(this.metaDir, 'scratchpad.json');
     this.migrationMarker = path.join(this.metaDir, 'migrated-from-sqlite.json');
 
     this.ensureDirs();
@@ -1015,6 +1016,86 @@ class VaultStore {
       }
     }
     return null;
+  }
+
+  getScratchpad() {
+    const fallbackNote = {
+      id: genId('sp'),
+      content: '',
+      updatedAt: nowIso(),
+    };
+    const fallback = {
+      activeId: fallbackNote.id,
+      pinned: true,
+      notes: [fallbackNote],
+      updatedAt: fallbackNote.updatedAt,
+    };
+    if (!fs.existsSync(this.scratchpadFile)) return fallback;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.scratchpadFile, 'utf8'));
+      const rawNotes = Array.isArray(parsed?.notes) ? parsed.notes : [];
+      const notes = rawNotes
+        .filter((n) => n && typeof n === 'object')
+        .map((n) => ({
+          id: typeof n.id === 'string' && n.id.trim() ? n.id.trim() : genId('sp'),
+          content: typeof n.content === 'string' ? n.content : '',
+          updatedAt: typeof n.updatedAt === 'string' && n.updatedAt ? n.updatedAt : nowIso(),
+        }));
+      if (notes.length === 0) return fallback;
+      const activeId = notes.some((n) => n.id === parsed?.activeId) ? parsed.activeId : notes[0].id;
+      return {
+        activeId,
+        pinned: parsed?.pinned !== false,
+        notes,
+        updatedAt: typeof parsed?.updatedAt === 'string' ? parsed.updatedAt : notes[0].updatedAt,
+      };
+    } catch {
+      return fallback;
+    }
+  }
+
+  saveScratchpad(payload = {}) {
+    const rawNotes = Array.isArray(payload?.notes) ? payload.notes : [];
+    const notes = rawNotes
+      .filter((n) => n && typeof n === 'object')
+      .slice(0, 50)
+      .map((n) => ({
+        id: typeof n.id === 'string' && n.id.trim() ? n.id.trim().slice(0, 80) : genId('sp'),
+        content: typeof n.content === 'string' ? n.content : '',
+        updatedAt: typeof n.updatedAt === 'string' && n.updatedAt ? n.updatedAt : nowIso(),
+      }));
+    if (notes.length === 0) {
+      notes.push({ id: genId('sp'), content: '', updatedAt: nowIso() });
+    }
+    const activeId = notes.some((n) => n.id === payload?.activeId) ? payload.activeId : notes[0].id;
+    const saved = {
+      activeId,
+      pinned: payload?.pinned !== false,
+      notes,
+      updatedAt: nowIso(),
+    };
+    atomicWriteFile(this.scratchpadFile, JSON.stringify(saved, null, 2));
+    return saved;
+  }
+
+  promoteScratchpadNote({ content = '', title = '' } = {}) {
+    const text = String(content || '');
+    const lines = text.replace(/\r\n/g, '\n').split('\n');
+    const firstNonEmpty = (lines.find((l) => l.trim()) || '').trim();
+    const derivedTitle = String(title || '').trim() || firstNonEmpty.slice(0, 40) || '随手记';
+    const esc = (s) =>
+      String(s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    const html = lines
+      .map((line) => (line.trim() === '' ? '<p></p>' : `<p>${esc(line)}</p>`))
+      .join('');
+    return this.saveNote({
+      title: derivedTitle,
+      content: html || '<p></p>',
+      folder_id: '',
+    });
   }
 
   getDrawing(drawingId) {
