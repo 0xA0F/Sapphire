@@ -192,7 +192,7 @@ export const BrushModal: React.FC<Props> = ({
     request.mode === 'annotate-image'
       ? 'arrow'
       : request.mode === 'edit-drawing'
-        ? 'select'
+        ? 'pan'
         : 'pen'
   );
   const [colorIdx, setColorIdx] = useState<number>(request.mode === 'annotate-image' ? 1 : 5);
