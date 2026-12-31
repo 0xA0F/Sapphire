@@ -188,7 +188,13 @@ export const BrushModal: React.FC<Props> = ({
   onClose,
   onToast,
 }) => {
-  const [tool, setTool] = useState<BrushToolId>(request.mode === 'annotate-image' ? 'arrow' : 'pen');
+  const [tool, setTool] = useState<BrushToolId>(
+    request.mode === 'annotate-image'
+      ? 'arrow'
+      : request.mode === 'edit-drawing'
+        ? 'select'
+        : 'pen'
+  );
   const [colorIdx, setColorIdx] = useState<number>(request.mode === 'annotate-image' ? 1 : 5);
   const [customHex, setCustomHex] = useState<string>('#ff3b30');
   const [useCustomColor, setUseCustomColor] = useState(false);
