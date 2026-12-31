@@ -5313,15 +5313,15 @@ body.is-sidebar-dragging * {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 0 12px 0 14px;
+  gap: 6px;
+  padding: 0 8px 0 10px;
   border-bottom: 1px solid #262c38;
   background: #171b22;
 }
 .brush-title-group {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
   min-width: 0;
 }
@@ -5332,8 +5332,13 @@ body.is-sidebar-dragging * {
   align-items: center;
   justify-content: center;
 }
-@media (max-width: 1320px) {
+@media (max-width: 1580px) {
   .brush-title-group .brush-dim {
+    display: none;
+  }
+}
+@media (max-width: 1360px) {
+  .brush-title-group .brush-title {
     display: none;
   }
 }
@@ -5354,7 +5359,7 @@ body.is-sidebar-dragging * {
 .brush-top-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   flex-shrink: 0;
 }
 .brush-top-sep {
@@ -5669,9 +5674,9 @@ body.is-sidebar-dragging * {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 6px;
-  border-radius: 10px;
+  gap: 4px;
+  padding: 3px 5px;
+  border-radius: 9px;
   background: #eaeff6;
   border: 1px solid #d4dce8;
   box-shadow: var(--md-sys-elevation-1);
@@ -5768,21 +5773,23 @@ body.is-sidebar-dragging * {
 .dock-group {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 1px;
+  flex-shrink: 0;
 }
 .dock-sep {
   width: 1px;
-  height: 18px;
+  height: 16px;
   background: #cbd5e3;
+  flex-shrink: 0;
 }
 .dock-tool {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: 24px;
+  height: 25px;
   border: none;
-  border-radius: 7px;
+  border-radius: 6px;
   background: transparent;
   color: #191c22;
   flex-shrink: 0;
@@ -5792,8 +5799,8 @@ body.is-sidebar-dragging * {
   cursor: default;
 }
 .dock-tool svg {
-  width: 15px;
-  height: 15px;
+  width: 14px;
+  height: 14px;
   fill: none;
   stroke: currentColor;
   stroke-width: 1.9;
@@ -5805,8 +5812,8 @@ body.is-sidebar-dragging * {
   color: #ffffff;
 }
 .dock-color {
-  width: 18px;
-  height: 18px;
+  width: 14px;
+  height: 14px;
   border-radius: var(--md-sys-shape-corner-full);
   border: 1.5px solid #ffffff;
   padding: 0;
@@ -5821,20 +5828,21 @@ body.is-sidebar-dragging * {
 .dock-color.active {
   transform: none;
   border-color: #ffffff;
-  box-shadow: 0 0 0 2px #1e56b5;
+  box-shadow: 0 0 0 1.5px #1e56b5;
 }
 .dock-palette-btn {
   position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 25px;
-  height: 25px;
+  width: 22px;
+  height: 22px;
   padding: 0;
   border: 1px solid #c7d3e3;
   border-radius: 6px;
   background: #dce4f0;
   color: #191c22;
+  flex-shrink: 0;
 }
 .dock-palette-btn.active {
   border-color: #1e56b5;
