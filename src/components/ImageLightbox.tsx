@@ -21,13 +21,32 @@ export const ImageLightbox: React.FC<Props> = ({
   const [scale, setScale] = useState(1);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
+  const [animateTransform, setAnimateTransform] = useState(false);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const scaleRef = useRef(scale);
   const offsetRef = useRef(offset);
+  const onCloseRef = useRef(onClose);
+  const animTimerRef = useRef<number | null>(null);
   scaleRef.current = scale;
   offsetRef.current = offset;
+  onCloseRef.current = onClose;
+
+  const triggerAnimate = () => {
+    setAnimateTransform(true);
+    if (animTimerRef.current !== null) window.clearTimeout(animTimerRef.current);
+    animTimerRef.current = window.setTimeout(() => {
+      animTimerRef.current = null;
+      setAnimateTransform(false);
+    }, 160);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (animTimerRef.current !== null) window.clearTimeout(animTimerRef.current);
+    };
+  }, []);
 
   const dragRef = useRef({
     active: false,
@@ -39,31 +58,46 @@ export const ImageLightbox: React.FC<Props> = ({
   });
 
   const resetView = () => {
+    triggerAnimate();
     scaleRef.current = 1;
     offsetRef.current = { x: 0, y: 0 };
     setScale(1);
     setOffset({ x: 0, y: 0 });
   };
 
+  // Only reset zoom/pan when the actual image `src` changes (never on parent re-renders!)
   useEffect(() => {
-    resetView();
+    scaleRef.current = 1;
+    offsetRef.current = { x: 0, y: 0 };
+    setScale(1);
+    setOffset({ x: 0, y: 0 });
+    setAnimateTransform(false);
+  }, [src]);
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
       if (e.key === '+' || e.key === '=') {
-        setScale((s) => Math.min(8, +(s * 1.2).toFixed(3)));
+        triggerAnimate();
+        const next = Math.min(8, +(scaleRef.current * 1.2).toFixed(3));
+        scaleRef.current = next;
+        setScale(next);
       }
       if (e.key === '-') {
-        setScale((s) => {
-          const next = Math.max(0.25, +(s / 1.2).toFixed(3));
-          if (next <= 1) setOffset({ x: 0, y: 0 });
-          return next;
-        });
+        triggerAnimate();
+        const next = Math.max(0.25, +(scaleRef.current / 1.2).toFixed(3));
+        scaleRef.current = next;
+        setScale(next);
+        if (next <= 1) {
+          offsetRef.current = { x: 0, y: 0 };
+          setOffset({ x: 0, y: 0 });
+        }
       }
       if (e.key === '0') resetView();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [src, onClose]);
+  }, []);
 
   // Non-passive wheel listener for smooth cursor-centered zoom (trackpad pinch & pan friendly)
   useEffect(() => {
@@ -71,6 +105,11 @@ export const ImageLightbox: React.FC<Props> = ({
     if (!stageEl) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
+      if (animTimerRef.current !== null) {
+        window.clearTimeout(animTimerRef.current);
+        animTimerRef.current = null;
+      }
+      setAnimateTransform(false);
       if (!e.ctrlKey && e.deltaMode === 0 && Math.abs(e.deltaX) > 0 && scaleRef.current > 1) {
         const nextO = {
           x: offsetRef.current.x - e.deltaX,
@@ -94,10 +133,15 @@ export const ImageLightbox: React.FC<Props> = ({
       const nextS = Math.max(0.25, Math.min(8, +(prevS * factor).toFixed(4)));
       const prevO = offsetRef.current;
       const ratio = nextS / prevS;
-      const nextO =
-        nextS <= 1 && e.deltaY > 0
-          ? { x: 0, y: 0 }
-          : { x: mx - (mx - prevO.x) * ratio, y: my - (my - prevO.y) * ratio };
+      const nextO = {
+        x: mx - (mx - prevO.x) * ratio,
+        y: my - (my - prevO.y) * ratio,
+      };
+      // Gently pull toward center only when zoomed out smaller than fit (avoids abrupt snap at 1.0)
+      if (nextS <= 0.98 && e.deltaY > 0) {
+        nextO.x *= 0.82;
+        nextO.y *= 0.82;
+      }
       scaleRef.current = nextS;
       offsetRef.current = nextO;
       setScale(nextS);
@@ -149,6 +193,7 @@ export const ImageLightbox: React.FC<Props> = ({
     if (scaleRef.current > 1.05) {
       resetView();
     } else {
+      triggerAnimate();
       scaleRef.current = 2;
       setScale(2);
     }
@@ -194,13 +239,16 @@ export const ImageLightbox: React.FC<Props> = ({
           <button
             type="button"
             className="lb-btn"
-            onClick={() =>
-              setScale((s) => {
-                const next = Math.max(0.25, +(s / 1.2).toFixed(3));
-                if (next <= 1) setOffset({ x: 0, y: 0 });
-                return next;
-              })
-            }
+            onClick={() => {
+              triggerAnimate();
+              const next = Math.max(0.25, +(scaleRef.current / 1.2).toFixed(3));
+              scaleRef.current = next;
+              setScale(next);
+              if (next <= 1) {
+                offsetRef.current = { x: 0, y: 0 };
+                setOffset({ x: 0, y: 0 });
+              }
+            }}
             title="缩小 (-)"
           >
             <ZoomOut size={16} />
@@ -209,7 +257,12 @@ export const ImageLightbox: React.FC<Props> = ({
           <button
             type="button"
             className="lb-btn"
-            onClick={() => setScale((s) => Math.min(8, +(s * 1.2).toFixed(3)))}
+            onClick={() => {
+              triggerAnimate();
+              const next = Math.min(8, +(scaleRef.current * 1.2).toFixed(3));
+              scaleRef.current = next;
+              setScale(next);
+            }}
             title="放大 (+)"
           >
             <ZoomIn size={16} />
@@ -252,7 +305,7 @@ export const ImageLightbox: React.FC<Props> = ({
           style={{
             transform: `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale})`,
             cursor: isDragging ? 'grabbing' : 'grab',
-            transition: isDragging ? 'none' : 'transform 120ms ease-out',
+            transition: isDragging || !animateTransform ? 'none' : 'transform 140ms ease-out',
           }}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}

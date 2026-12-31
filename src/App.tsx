@@ -1108,7 +1108,22 @@ export const App: React.FC = () => {
       void api
         .getSyncStatus()
         .then((st) => {
-          if (mounted) setSyncStatus(st);
+          if (!mounted) return;
+          setSyncStatus((prev) => {
+            if (
+              prev &&
+              prev.enabled === st.enabled &&
+              prev.syncing === st.syncing &&
+              prev.pendingPush === st.pendingPush &&
+              prev.lastSyncAt === st.lastSyncAt &&
+              prev.lastError === st.lastError &&
+              prev.fileCount === st.fileCount &&
+              prev.latencyMs === st.latencyMs
+            ) {
+              return prev;
+            }
+            return st;
+          });
         })
         .catch(() => {});
     };
