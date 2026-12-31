@@ -11,8 +11,6 @@ import {
   Sun,
   Download,
   Crop,
-  ZoomIn,
-  ZoomOut,
   RotateCcw,
   Palette,
 } from 'lucide-react';
@@ -189,11 +187,7 @@ export const BrushModal: React.FC<Props> = ({
   onToast,
 }) => {
   const [tool, setTool] = useState<BrushToolId>(
-    request.mode === 'annotate-image'
-      ? 'arrow'
-      : request.mode === 'edit-drawing'
-        ? 'pan'
-        : 'pen'
+    request.mode === 'annotate-image' ? 'arrow' : 'pan'
   );
   const [colorIdx, setColorIdx] = useState<number>(request.mode === 'annotate-image' ? 1 : 5);
   const [customHex, setCustomHex] = useState<string>('#ff3b30');
@@ -3152,40 +3146,15 @@ export const BrushModal: React.FC<Props> = ({
         </div>
 
         <div className="brush-top-actions">
-          <div className="brush-zoom-group" aria-label="画布缩放">
-            <button
-              type="button"
-              className="brush-zoom-btn"
-              title="缩小画布 (-)"
-              onClick={() => zoomByFactor(1 / 1.2)}
-            >
-              <ZoomOut size={13} />
-            </button>
-            <button
-              type="button"
-              className="brush-zoom-val"
-              title={`点击复位 100% (0) · ${modCombo('滚轮')} 缩放画布`}
-              onClick={resetViewport}
-            >
-              {Math.round(viewScale * 100)}%
-            </button>
-            <button
-              type="button"
-              className="brush-zoom-btn"
-              title="放大画布 (+)"
-              onClick={() => zoomByFactor(1.2)}
-            >
-              <ZoomIn size={13} />
-            </button>
-            <button
-              type="button"
-              className="brush-zoom-btn"
-              title="复位居中 (0)"
-              onClick={resetViewport}
-            >
-              <RotateCcw size={12} />
-            </button>
-          </div>
+          <button
+            type="button"
+            className={`brush-zoom-pill${Math.abs(viewScale - 1) > 0.01 ? ' is-zoomed' : ''}`}
+            aria-label="画布缩放百分比"
+            title={`点击复位 100% (0) · ${modCombo('滚轮')} 直接缩放画布`}
+            onClick={resetViewport}
+          >
+            {Math.round(viewScale * 100)}%
+          </button>
 
           <span className="brush-top-sep" aria-hidden="true" />
 

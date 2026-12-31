@@ -5310,15 +5310,16 @@ body.is-sidebar-dragging * {
 .brush-topbar {
   flex-shrink: 0;
   height: 44px;
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(min-content, 1fr) auto minmax(min-content, 1fr);
   align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 0 8px 0 10px;
+  gap: 8px;
+  padding: 0 10px 0 14px;
   border-bottom: 1px solid #262c38;
   background: #171b22;
 }
 .brush-title-group {
+  justify-self: start;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -5326,7 +5327,8 @@ body.is-sidebar-dragging * {
   min-width: 0;
 }
 .brush-dock-inline {
-  flex: 1;
+  justify-self: center;
+  max-width: 100%;
   min-width: 0;
   display: flex;
   align-items: center;
@@ -5357,6 +5359,7 @@ body.is-sidebar-dragging * {
   white-space: nowrap;
 }
 .brush-top-actions {
+  justify-self: end;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -5389,6 +5392,28 @@ body.is-sidebar-dragging * {
   background: transparent;
   color: #b7c0cf;
   cursor: pointer;
+}
+.brush-zoom-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 48px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.04);
+  color: #dde3ee;
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.brush-zoom-pill.is-zoomed {
+  color: #93c5fd;
+  border-color: rgba(96, 165, 250, 0.35);
+  background: rgba(59, 130, 246, 0.14);
 }
 .brush-zoom-val {
   min-width: 40px;
@@ -5730,6 +5755,16 @@ body.is-sidebar-dragging * {
 .brush-tab-shell.is-whiteboard .brush-zoom-btn {
   color: #475569;
 }
+.brush-tab-shell.is-whiteboard .brush-zoom-pill {
+  border-color: #d8e0eb;
+  background: #ffffff;
+  color: #334155;
+}
+.brush-tab-shell.is-whiteboard .brush-zoom-pill.is-zoomed {
+  color: #1d4ed8;
+  border-color: rgba(37, 99, 235, 0.32);
+  background: rgba(37, 99, 235, 0.08);
+}
 .brush-tab-shell.is-whiteboard .brush-zoom-val {
   color: #1e293b;
 }
@@ -5760,6 +5795,7 @@ body.is-sidebar-dragging * {
 @media (hover: hover) {
   .brush-tab-shell.is-whiteboard .brush-zoom-btn:hover,
   .brush-tab-shell.is-whiteboard .brush-zoom-val:hover,
+  .brush-tab-shell.is-whiteboard .brush-zoom-pill:hover,
   .brush-tab-shell.is-whiteboard .brush-top-btn:hover:not(:disabled):not(.is-save),
   .brush-tab-shell.is-whiteboard .brush-close-btn:hover {
     background: #e9eef5;
@@ -6158,7 +6194,8 @@ body.is-sidebar-dragging * {
   }
   .brush-top-btn:not(.is-save):hover:not(:disabled),
   .brush-zoom-btn:hover,
-  .brush-zoom-val:hover {
+  .brush-zoom-val:hover,
+  .brush-zoom-pill:hover {
     background: #323846;
   }
   .tree-folder-inline-btn:hover {
