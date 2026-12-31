@@ -5683,6 +5683,88 @@ body.is-sidebar-dragging * {
 .brush-dock::-webkit-scrollbar {
   display: none;
 }
+
+/* Harmonized Whiteboard Light Top Bar (zero harsh black strip over white canvas!) */
+.brush-tab-shell.is-whiteboard .brush-topbar {
+  background: #f5f7fa;
+  border-bottom-color: #e2e8f0;
+}
+.brush-tab-shell.is-whiteboard .brush-title {
+  color: #1e293b;
+}
+.brush-tab-shell.is-whiteboard .brush-dim {
+  color: #64748b;
+}
+.brush-tab-shell.is-whiteboard .brush-dirty-pill {
+  background: rgba(217, 119, 6, 0.12);
+  color: #b45309;
+  border-color: rgba(217, 119, 6, 0.28);
+}
+.brush-tab-shell.is-whiteboard .brush-dock {
+  background: #ffffff;
+  border-color: #dde3ee;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+}
+.brush-tab-shell.is-whiteboard .brush-top-sep {
+  background: rgba(15, 23, 42, 0.12);
+}
+.brush-tab-shell.is-whiteboard .brush-zoom-group {
+  border-color: #d8e0eb;
+  background: #ffffff;
+}
+.brush-tab-shell.is-whiteboard .brush-zoom-btn {
+  color: #475569;
+}
+.brush-tab-shell.is-whiteboard .brush-zoom-val {
+  color: #1e293b;
+}
+.brush-tab-shell.is-whiteboard .brush-top-btn {
+  border-color: #d8e0eb;
+  background: #ffffff;
+  color: #334155;
+}
+.brush-tab-shell.is-whiteboard .brush-top-btn.is-icon,
+.brush-tab-shell.is-whiteboard .brush-close-btn {
+  border-color: transparent;
+  background: transparent;
+  color: #475569;
+}
+.brush-tab-shell.is-whiteboard .brush-top-btn.is-save {
+  border-color: transparent;
+  background: #2563eb;
+  color: #ffffff;
+}
+@media (hover: hover) {
+  .brush-tab-shell.is-whiteboard .brush-zoom-btn:hover,
+  .brush-tab-shell.is-whiteboard .brush-zoom-val:hover,
+  .brush-tab-shell.is-whiteboard .brush-top-btn:hover:not(:disabled):not(.is-save),
+  .brush-tab-shell.is-whiteboard .brush-close-btn:hover {
+    background: #e9eef5;
+    color: #0f172a;
+  }
+}
+
+/* Harmonized Blackboard Dark Top Bar */
+.brush-tab-shell.is-blackboard .brush-dock {
+  background: #202530;
+  border-color: #323949;
+  color: #dbe3f0;
+}
+.brush-tab-shell.is-blackboard .dock-tool {
+  color: #cbd5e1;
+}
+.brush-tab-shell.is-blackboard .dock-tool.active {
+  background: #2563eb;
+  color: #ffffff;
+}
+.brush-tab-shell.is-blackboard .dock-sep {
+  background: #363f52;
+}
+.brush-tab-shell.is-blackboard .dock-palette-btn {
+  color: #cbd5e1;
+  border-color: #384152;
+  background: #2a3140;
+}
 .dock-group {
   display: flex;
   align-items: center;

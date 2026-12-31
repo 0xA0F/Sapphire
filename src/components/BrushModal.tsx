@@ -2939,7 +2939,7 @@ export const BrushModal: React.FC<Props> = ({
 
   return (
     <div
-      className="brush-tab-shell"
+      className={`brush-tab-shell is-${boardMode}`}
       data-role="brush-tab-page"
     >
       {/* Slim Modern Top Bar */}
