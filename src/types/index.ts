@@ -397,6 +397,7 @@ export interface DesktopBridge {
   ) => () => void;
   onSyncUpdated?: (cb: (summary: any) => void) => () => void;
   hideScratchpad?: () => Promise<{ ok: boolean }>;
+  toggleScratchpadMaximize?: () => Promise<{ ok: boolean; maximized?: boolean }>;
   setScratchpadPinned?: (pinned: boolean) => Promise<{ ok: boolean; pinned: boolean }>;
   getScratchpadShortcut?: () => Promise<{
     shortcut: string;

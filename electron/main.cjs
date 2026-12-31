@@ -56,29 +56,47 @@ function getScratchpadConfigPath() {
   return path.join(app.getPath('userData'), 'scratchpad-config.json');
 }
 
-function loadScratchpadShortcut() {
+function loadScratchpadConfig() {
   try {
     const fp = getScratchpadConfigPath();
     if (fs.existsSync(fp)) {
       const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
-      if (typeof parsed?.shortcut === 'string' && parsed.shortcut.trim()) {
-        return parsed.shortcut.trim();
-      }
+      return {
+        shortcut:
+          typeof parsed?.shortcut === 'string' && parsed.shortcut.trim()
+            ? parsed.shortcut.trim()
+            : 'Alt+Shift+Space',
+        bounds:
+          parsed?.bounds &&
+          typeof parsed.bounds.width === 'number' &&
+          typeof parsed.bounds.height === 'number'
+            ? parsed.bounds
+            : null,
+      };
     }
   } catch {
     // ignore
   }
-  return 'Alt+Shift+Space';
+  return { shortcut: 'Alt+Shift+Space', bounds: null };
 }
 
-function saveScratchpadShortcut(shortcut) {
+function saveScratchpadConfig(partial) {
   try {
+    const cur = loadScratchpadConfig();
     const fp = getScratchpadConfigPath();
     fs.mkdirSync(path.dirname(fp), { recursive: true });
-    fs.writeFileSync(fp, JSON.stringify({ shortcut }, null, 2), 'utf8');
+    fs.writeFileSync(fp, JSON.stringify({ ...cur, ...partial }, null, 2), 'utf8');
   } catch {
     // ignore
   }
+}
+
+function loadScratchpadShortcut() {
+  return loadScratchpadConfig().shortcut;
+}
+
+function saveScratchpadShortcut(shortcut) {
+  saveScratchpadConfig({ shortcut });
 }
 
 function getDefaultDataDir() {
@@ -668,6 +686,16 @@ function registerIpc() {
       scratchpadWindow.hide();
     }
     return { ok: true };
+  });
+
+  ipcMain.handle('notebook:toggleScratchpadMaximize', () => {
+    if (!scratchpadWindow || scratchpadWindow.isDestroyed()) return { ok: false };
+    if (scratchpadWindow.isMaximized()) {
+      scratchpadWindow.unmaximize();
+    } else {
+      scratchpadWindow.maximize();
+    }
+    return { ok: true, maximized: scratchpadWindow.isMaximized() };
   });
 
   ipcMain.handle('notebook:setScratchpadPinned', (_evt, pinned) => {
@@ -1437,18 +1465,46 @@ if (!gotSingleInstanceLock) {
     } catch {
       initialPinned = true;
     }
+    const spCfg = loadScratchpadConfig();
+    let initW = 580;
+    let initH = 440;
+    let initX;
+    let initY;
+    if (spCfg.bounds) {
+      initW = Math.max(420, Math.round(spCfg.bounds.width));
+      initH = Math.max(260, Math.round(spCfg.bounds.height));
+      if (typeof spCfg.bounds.x === 'number' && typeof spCfg.bounds.y === 'number') {
+        const d = screen.getDisplayNearestPoint({
+          x: Math.round(spCfg.bounds.x + initW / 2),
+          y: Math.round(spCfg.bounds.y + 20),
+        });
+        const wa = d.workArea;
+        if (
+          spCfg.bounds.x >= wa.x - initW + 80 &&
+          spCfg.bounds.x <= wa.x + wa.width - 80 &&
+          spCfg.bounds.y >= wa.y - 20 &&
+          spCfg.bounds.y <= wa.y + wa.height - 60
+        ) {
+          initX = Math.round(spCfg.bounds.x);
+          initY = Math.round(spCfg.bounds.y);
+          scratchpadHasUserMoved = true;
+        }
+      }
+    }
     scratchpadWindow = new BrowserWindow({
-      width: 460,
-      height: 360,
-      minWidth: 340,
-      minHeight: 220,
+      width: initW,
+      height: initH,
+      ...(typeof initX === 'number' && typeof initY === 'number' ? { x: initX, y: initY } : {}),
+      minWidth: 420,
+      minHeight: 260,
+      title: '随手记',
       show: false,
-      frame: false,
+      titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+      ...(process.platform === 'darwin' ? { trafficLightPosition: { x: 14, y: 13 } } : {}),
       resizable: true,
-      minimizable: false,
-      maximizable: false,
+      minimizable: true,
+      maximizable: true,
       fullscreenable: false,
-      skipTaskbar: true,
       hasShadow: true,
       roundedCorners: true,
       alwaysOnTop: initialPinned,
@@ -1461,23 +1517,38 @@ if (!gotSingleInstanceLock) {
       },
     });
     if (process.platform === 'darwin') {
-      if (typeof scratchpadWindow.setWindowButtonVisibility === 'function') {
-        scratchpadWindow.setWindowButtonVisibility(false);
-      }
       scratchpadWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
     }
+    let spBoundsTimer = null;
+    const persistSpBounds = () => {
+      if (!scratchpadWindow || scratchpadWindow.isDestroyed() || scratchpadWindow.isMaximized()) return;
+      saveScratchpadConfig({ bounds: scratchpadWindow.getBounds() });
+    };
+    const scheduleSpBounds = () => {
+      if (spBoundsTimer) clearTimeout(spBoundsTimer);
+      spBoundsTimer = setTimeout(persistSpBounds, 300);
+    };
     scratchpadWindow.on('move', () => {
       if (scratchpadWindow && scratchpadWindow.isVisible()) {
         scratchpadHasUserMoved = true;
+        scheduleSpBounds();
+      }
+    });
+    scratchpadWindow.on('resize', () => {
+      if (scratchpadWindow && scratchpadWindow.isVisible()) {
+        scheduleSpBounds();
       }
     });
     scratchpadWindow.on('close', (e) => {
+      if (spBoundsTimer) clearTimeout(spBoundsTimer);
+      persistSpBounds();
       if (!isQuitting) {
         e.preventDefault();
         scratchpadWindow.hide();
       }
     });
     scratchpadWindow.on('closed', () => {
+      if (spBoundsTimer) clearTimeout(spBoundsTimer);
       scratchpadWindow = null;
     });
     await scratchpadWindow.loadURL(`${base}/?scratchpad=1`);
@@ -1487,11 +1558,14 @@ if (!gotSingleInstanceLock) {
   const toggleScratchpad = async (fromTray = false) => {
     const win = await ensureScratchpadWindow();
     if (!win || win.isDestroyed()) return;
-    if (win.isVisible() && win.isFocused()) {
+    if (win.isVisible() && !win.isMinimized() && win.isFocused()) {
       win.hide();
       return;
     }
-    if (!win.isVisible() || fromTray) {
+    if (win.isMinimized()) {
+      win.restore();
+    }
+    if (!win.isVisible() || (fromTray && !scratchpadHasUserMoved)) {
       positionScratchpadWindow(fromTray);
     }
     if (process.platform === 'darwin') {

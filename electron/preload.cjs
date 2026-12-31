@@ -45,6 +45,7 @@ contextBridge.exposeInMainWorld('desktopBridge', {
     return () => ipcRenderer.removeListener('sync:updated', listener);
   },
   hideScratchpad: () => ipcRenderer.invoke('notebook:hideScratchpad'),
+  toggleScratchpadMaximize: () => ipcRenderer.invoke('notebook:toggleScratchpadMaximize'),
   setScratchpadPinned: (pinned) => ipcRenderer.invoke('notebook:setScratchpadPinned', Boolean(pinned)),
   getScratchpadShortcut: () => ipcRenderer.invoke('notebook:getScratchpadShortcut'),
   setScratchpadShortcut: (shortcut) => ipcRenderer.invoke('notebook:setScratchpadShortcut', String(shortcut || '')),

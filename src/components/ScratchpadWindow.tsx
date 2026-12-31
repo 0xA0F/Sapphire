@@ -38,6 +38,14 @@ export const ScratchpadWindow: React.FC = () => {
   const [savedAt, setSavedAt] = useState('');
   const [toast, setToast] = useState<string | null>(null);
   const [promoting, setPromoting] = useState(false);
+  const [fontSize, setFontSize] = useState<number>(() => {
+    try {
+      const v = Number(window.localStorage.getItem('sapphire_sp_font_size'));
+      return Number.isFinite(v) && v >= 12 && v <= 22 ? v : 14;
+    } catch {
+      return 14;
+    }
+  });
   const [shortcutInfo, setShortcutInfo] = useState<{
     shortcut: string;
     label: string;
@@ -165,16 +173,49 @@ export const ScratchpadWindow: React.FC = () => {
         void hydrate();
       }
     });
+    const onBeforeUnload = () => {
+      if (!loadedRef.current || !dirtyRef.current) return;
+      try {
+        void fetch('/api/scratchpad', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            activeId: activeIdRef.current,
+            pinned: pinnedRef.current,
+            notes: notesRef.current,
+          }),
+          keepalive: true,
+        });
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
     return () => {
       offShown?.();
       offSync?.();
+      window.removeEventListener('beforeunload', onBeforeUnload);
       if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
     };
   }, [applyTheme, hydrate]);
 
   const activeNote = notes.find((n) => n.id === activeId) || notes[0];
-  const charCount = (activeNote?.content || '').length;
+  const activeText = activeNote?.content || '';
+  const charCount = activeText.length;
+  const lineCount = activeText ? activeText.split(/\r?\n/).length : 1;
+
+  const adjustFontSize = (delta: number) => {
+    setFontSize((prev) => {
+      const next = Math.max(12, Math.min(22, prev + delta));
+      try {
+        window.localStorage.setItem('sapphire_sp_font_size', String(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
 
   const handleChangeText = (value: string) => {
     const id = activeIdRef.current;
@@ -301,9 +342,20 @@ export const ScratchpadWindow: React.FC = () => {
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       handleHide();
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'w') {
+      e.preventDefault();
+      if (notesRef.current.length > 1) {
+        const fakeEvent = { stopPropagation: () => {} } as React.MouseEvent;
+        handleCloseTab(fakeEvent, activeIdRef.current);
+      } else {
+        handleHide();
+      }
       return;
     }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
@@ -331,7 +383,14 @@ export const ScratchpadWindow: React.FC = () => {
 
   return (
     <div className="scratchpad-shell">
-      <header className="sp-topbar">
+      <header
+        className="sp-topbar"
+        onDoubleClick={(e) => {
+          const target = e.target as HTMLElement;
+          if (target.closest('button, .sp-tab, .sp-actions')) return;
+          void window.desktopBridge?.toggleScratchpadMaximize?.();
+        }}
+      >
         <div className="sp-tabs" role="tablist" aria-label="随手记标签页">
           {notes.map((n, i) => {
             const active = n.id === activeId;
@@ -385,37 +444,52 @@ export const ScratchpadWindow: React.FC = () => {
             <FilePlus2 size={12} />
             <span>转入笔记</span>
           </button>
-          <button
-            type="button"
-            className="sp-icon-btn"
-            title={`收起 (Esc / ${shortcutInfo.label}，内容自动保留)`}
-            onClick={handleHide}
-          >
-            <X size={14} />
-          </button>
         </div>
       </header>
 
       <textarea
         ref={textareaRef}
         className="sp-textarea"
-        value={activeNote?.content || ''}
+        style={{ fontSize: `${fontSize}px` }}
+        value={activeText}
         onChange={(e) => handleChangeText(e.target.value)}
         onKeyDown={handleKeyDown}
-        placeholder="随手记点什么…（仅存本地 · 转入笔记后才同步）"
+        placeholder="随手记点什么…"
         spellCheck={false}
       />
 
       <footer className="sp-footer">
         <span className="sp-status">
+          <span className={`sp-dot${saveState === 'saving' ? ' is-saving' : ''}`} aria-hidden="true" />
+          <span className="sp-status-prefix">仅存本地 · </span>
           {saveState === 'saving'
             ? '保存中…'
             : saveState === 'saved' && savedAt
-              ? `仅存本地 · 已保存 ${savedAt}`
-              : '仅存本地 · 自动保存'}
+              ? `已保存 ${savedAt}`
+              : '自动保存'}
         </span>
         <div className="sp-footer-right">
-          <span>{charCount} 字</span>
+          <span className="sp-meta-text">
+            {charCount} 字<span className="sp-meta-lines"> · {lineCount} 行</span>
+          </span>
+          <div className="sp-size-group" aria-label="字号调整">
+            <button
+              type="button"
+              className="sp-size-btn"
+              title="减小字号"
+              onClick={() => adjustFontSize(-1)}
+            >
+              A-
+            </button>
+            <button
+              type="button"
+              className="sp-size-btn"
+              title="增大字号"
+              onClick={() => adjustFontSize(1)}
+            >
+              A+
+            </button>
+          </div>
           <button
             type="button"
             className={`sp-kbd-btn${shortcutInfo.registered ? '' : ' is-warn'}`}
