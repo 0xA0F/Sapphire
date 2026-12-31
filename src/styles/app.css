@@ -5649,7 +5649,7 @@ body.is-sidebar-dragging * {
   justify-content: center;
   padding: 5px 12px;
   background: #14171d;
-  border-top: 1px solid #242a35;
+  border-bottom: 1px solid #242a35;
   z-index: 20;
 }
 .brush-dock {
@@ -5752,7 +5752,6 @@ body.is-sidebar-dragging * {
 }
 .brush-color-matrix-popover {
   position: fixed;
-  bottom: 52px;
   z-index: 1320;
 }
 .dock-width {
