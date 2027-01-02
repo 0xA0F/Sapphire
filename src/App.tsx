@@ -1588,6 +1588,10 @@ export const App: React.FC = () => {
           sidebarWidth={settings.sidebarWidth}
           blogConfig={blogConfig}
           storageInfo={storageInfo}
+          lastHighlightColor={settings.lastHighlightColor}
+          lastTextColor={settings.lastTextColor}
+          onHighlightColorChange={(c) => updateSettings({ lastHighlightColor: c })}
+          onTextColorChange={(c) => updateSettings({ lastTextColor: c })}
           onSwitchToVault={(dirPath) => {
             if (dirPath && dirPath !== storageInfo?.dataDir) {
               void handleSwitchVaultDirect(dirPath);

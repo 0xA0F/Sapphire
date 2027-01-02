@@ -38,16 +38,29 @@ interface Props {
   editor: Editor | null;
   lastHighlightColor: string;
   lastTextColor: string;
-  aiConfig: AiConfig;
+  aiConfig?: AiConfig;
   onHighlightColorChange: (color: string) => void;
   onTextColorChange: (color: string) => void;
   onInsertImages: () => void;
-  onOpenBrush: () => void;
-  onOpenAiSettings: () => void;
+  onOpenBrush?: () => void;
+  onOpenAiSettings?: () => void;
   onToast: (msg: string) => void;
+  headingLevels?: number[];
+  hideBrush?: boolean;
+  hideAi?: boolean;
+  hideTimestamp?: boolean;
+  insertImageLabel?: string;
+  insertImageTitle?: string;
   disabledFormatting?: boolean;
   rightSlot?: React.ReactNode;
 }
+
+const HEADING_OPTIONS: Record<number, { label: string; short: string; className: string }> = {
+  1: { label: '一级标题 H1', short: 'H1', className: 'pop-h1' },
+  2: { label: '二级标题 H2', short: 'H2', className: 'pop-h2' },
+  3: { label: '三级标题 H3', short: 'H3', className: 'pop-h3' },
+  4: { label: '四级标题 H4', short: 'H4', className: 'pop-h4' },
+};
 
 export const EditorToolbar: React.FC<Props> = ({
   editor,
@@ -60,6 +73,12 @@ export const EditorToolbar: React.FC<Props> = ({
   onOpenBrush,
   onOpenAiSettings,
   onToast,
+  headingLevels = [1, 2, 3],
+  hideBrush = false,
+  hideAi = false,
+  hideTimestamp = false,
+  insertImageLabel = '插图',
+  insertImageTitle,
   disabledFormatting = false,
   rightSlot,
 }) => {
@@ -201,13 +220,20 @@ export const EditorToolbar: React.FC<Props> = ({
     setHoverGrid({ rows: 0, cols: 0 });
   };
 
-  const currentHeadingLabel = editor.isActive('heading', { level: 1 })
-    ? 'H1'
-    : editor.isActive('heading', { level: 2 })
-      ? 'H2'
-      : editor.isActive('heading', { level: 3 })
-        ? 'H3'
-        : '正文';
+  const activeHeadingLevel = headingLevels.find((lvl) =>
+    editor.isActive('heading', { level: lvl })
+  );
+  const currentHeadingLabel = activeHeadingLevel
+    ? HEADING_OPTIONS[activeHeadingLevel]?.short || `H${activeHeadingLevel}`
+    : editor.isActive('heading', { level: 1 })
+      ? 'H1'
+      : editor.isActive('heading', { level: 2 })
+        ? 'H2'
+        : editor.isActive('heading', { level: 3 })
+          ? 'H3'
+          : editor.isActive('heading', { level: 4 })
+            ? 'H4'
+            : '正文';
 
   return (
     <div className="editor-toolbar" ref={barRef}>
@@ -265,36 +291,23 @@ export const EditorToolbar: React.FC<Props> = ({
             >
               正文
             </button>
-            <button
-              type="button"
-              className={`pop-row pop-h1${editor.isActive('heading', { level: 1 }) ? ' active' : ''}`}
-              onClick={() => {
-                editor.chain().focus().toggleHeading({ level: 1 }).run();
-                setOpenMenu(null);
-              }}
-            >
-              一级标题 H1
-            </button>
-            <button
-              type="button"
-              className={`pop-row pop-h2${editor.isActive('heading', { level: 2 }) ? ' active' : ''}`}
-              onClick={() => {
-                editor.chain().focus().toggleHeading({ level: 2 }).run();
-                setOpenMenu(null);
-              }}
-            >
-              二级标题 H2
-            </button>
-            <button
-              type="button"
-              className={`pop-row pop-h3${editor.isActive('heading', { level: 3 }) ? ' active' : ''}`}
-              onClick={() => {
-                editor.chain().focus().toggleHeading({ level: 3 }).run();
-                setOpenMenu(null);
-              }}
-            >
-              小标题 H3
-            </button>
+            {headingLevels.map((lvl) => {
+              const meta = HEADING_OPTIONS[lvl];
+              if (!meta) return null;
+              return (
+                <button
+                  key={lvl}
+                  type="button"
+                  className={`pop-row ${meta.className}${editor.isActive('heading', { level: lvl }) ? ' active' : ''}`}
+                  onClick={() => {
+                    editor.chain().focus().toggleHeading({ level: lvl as 1 | 2 | 3 | 4 }).run();
+                    setOpenMenu(null);
+                  }}
+                >
+                  {meta.label}
+                </button>
+              );
+            })}
           </div>
         )}
       </div>
@@ -663,15 +676,17 @@ export const EditorToolbar: React.FC<Props> = ({
         >
           <Minus size={15} />
         </button>
-        <button
-          type="button"
-          className="fmt-btn"
-          title="插入当前日期时间"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={insertTimestamp}
-        >
-          <Clock size={15} />
-        </button>
+        {!hideTimestamp && (
+          <button
+            type="button"
+            className="fmt-btn"
+            title="插入当前日期时间"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={insertTimestamp}
+          >
+            <Clock size={15} />
+          </button>
+        )}
       </div>
 
       <span className="tb-divider" />
@@ -681,59 +696,63 @@ export const EditorToolbar: React.FC<Props> = ({
         <button
           type="button"
           className="fmt-btn fmt-labeled"
-          title={`插入本地图片（也支持直接 ${modCombo('V')} 粘贴多张截图并排显示）`}
+          title={insertImageTitle || `插入本地图片（也支持直接 ${modCombo('V')} 粘贴多张截图并排显示）`}
           onMouseDown={(e) => e.preventDefault()}
           onClick={onInsertImages}
         >
           <ImagePlus size={15} />
-          <span>插图</span>
+          <span>{insertImageLabel}</span>
         </button>
-        <button
-          type="button"
-          className="fmt-btn fmt-labeled is-brush"
-          title="打开内置 MacBrush 画板绘制并插入（双击绘图可随时修改）"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={onOpenBrush}
-        >
-          <CanvasIcon size={15} />
-          <span>绘图</span>
-        </button>
-        <div className="tb-dropdown-wrap">
+        {!hideBrush && onOpenBrush && (
           <button
             type="button"
-            className={`fmt-btn fmt-labeled is-ai${openMenu === 'ai' ? ' active' : ''}`}
-            data-role="ai-toolbar-btn"
-            title="AI 写作助手（选中文字后点击，可润色、重写、精简、翻译等）"
-            onMouseDown={(e) => {
-              e.preventDefault();
-              captureAiSelection();
-            }}
-            onClick={() => {
-              if (openMenu === 'ai') {
-                closeMenu();
-              } else {
-                captureAiSelection();
-                setOpenMenu('ai');
-              }
-            }}
+            className="fmt-btn fmt-labeled is-brush"
+            title="打开内置 MacBrush 画板绘制并插入（双击绘图可随时修改）"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={onOpenBrush}
           >
-            <Sparkles size={14} />
-            <span>AI</span>
+            <CanvasIcon size={15} />
+            <span>绘图</span>
           </button>
+        )}
+        {!hideAi && aiConfig && onOpenAiSettings && (
+          <div className="tb-dropdown-wrap">
+            <button
+              type="button"
+              className={`fmt-btn fmt-labeled is-ai${openMenu === 'ai' ? ' active' : ''}`}
+              data-role="ai-toolbar-btn"
+              title="AI 写作助手（选中文字后点击，可润色、重写、精简、翻译等）"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                captureAiSelection();
+              }}
+              onClick={() => {
+                if (openMenu === 'ai') {
+                  closeMenu();
+                } else {
+                  captureAiSelection();
+                  setOpenMenu('ai');
+                }
+              }}
+            >
+              <Sparkles size={14} />
+              <span>AI</span>
+            </button>
 
-          {openMenu === 'ai' && (
-            <AiAssistantPopover
-              ref={popoverRef}
-              editor={editor}
-              aiConfig={aiConfig}
-              selection={aiSelection}
-              style={popoverShiftX ? { transform: `translateX(${popoverShiftX}px)` } : undefined}
-              onOpenAiSettings={onOpenAiSettings}
-              onClose={closeMenu}
-              onToast={onToast}
-            />
-          )}
-        </div>
+            {openMenu === 'ai' && (
+              <AiAssistantPopover
+                ref={popoverRef}
+                editor={editor}
+                aiConfig={aiConfig}
+                selection={aiSelection}
+                style={popoverShiftX ? { transform: `translateX(${popoverShiftX}px)` } : undefined}
+                onOpenAiSettings={onOpenAiSettings}
+                onClose={closeMenu}
+                onToast={onToast}
+              />
+            )}
+          </div>
+        )}
       </div>
 
       </div>

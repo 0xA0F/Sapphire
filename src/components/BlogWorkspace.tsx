@@ -2,55 +2,53 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useEditor, EditorContent } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import Image from '@tiptap/extension-image';
-import Highlight from '@tiptap/extension-highlight';
 import { TextStyle, Color } from '@tiptap/extension-text-style';
+import { Table, TableRow, TableCell, TableHeader } from '@tiptap/extension-table';
+import { TaskList, TaskItem } from '@tiptap/extension-list';
 import Placeholder from '@tiptap/extension-placeholder';
 import {
-  Bold,
   Check,
   ChevronDown,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
-  Code,
   ExternalLink,
   Folder,
   FolderOpen,
   Globe,
-  Heading2,
-  Heading3,
-  Highlighter,
   ImagePlus,
-  Italic,
-  List,
-  ListOrdered,
   Loader2,
   MessageSquare,
   MessageSquarePlus,
-  Minus,
   Pencil,
   Plus,
-  Quote,
-  Redo2,
   RefreshCw,
-  RemoveFormatting,
   Search,
   Send,
   Settings,
-  Strikethrough,
   Trash2,
-  Underline as UnderlineIcon,
-  Undo2,
   X,
 } from 'lucide-react';
 import type { BlogCategory, BlogConfig, BlogPost, StorageInfo } from '../types';
 import { api, fileToDataUrl } from '../services/api';
 import { modCombo } from '../utils/platform';
+import {
+  ListTabIndent,
+  PreserveEmptyTaskItemOnEnter,
+  ResetMarksOnEnter,
+  SmartHighlight,
+} from '../editor/extensions';
+import { EditorToolbar } from './EditorToolbar';
+import { TableControls } from './TableControls';
 
 interface Props {
   sidebarWidth: number;
   blogConfig: BlogConfig;
   storageInfo: StorageInfo | null;
+  lastHighlightColor: string;
+  lastTextColor: string;
+  onHighlightColorChange: (color: string) => void;
+  onTextColorChange: (color: string) => void;
   onSwitchToVault: (dirPath?: string) => void;
   onCreateVault: (name: string) => Promise<void> | void;
   onOpenSettings: (tab?: 'appearance' | 'storage' | 'sync' | 'blog') => void;
@@ -126,6 +124,10 @@ export const BlogWorkspace: React.FC<Props> = ({
   sidebarWidth,
   blogConfig,
   storageInfo,
+  lastHighlightColor,
+  lastTextColor,
+  onHighlightColorChange,
+  onTextColorChange,
   onSwitchToVault,
   onCreateVault,
   onOpenSettings,
@@ -181,6 +183,7 @@ export const BlogWorkspace: React.FC<Props> = ({
   const switcherRef = useRef<HTMLDivElement | null>(null);
   const switcherBtnRef = useRef<HTMLButtonElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const editorScrollRef = useRef<HTMLDivElement | null>(null);
   const loadingContentRef = useRef(false);
 
   const persistExpanded = (next: Set<string>) => {
@@ -201,19 +204,35 @@ export const BlogWorkspace: React.FC<Props> = ({
 
   const editor = useEditor({
     extensions: [
-      StarterKit.configure({ heading: { levels: [2, 3, 4] } }),
-      Image.configure({ inline: false }),
-      Highlight.configure({ multicolor: true }),
+      StarterKit.configure({
+        heading: { levels: [2, 3, 4] },
+        link: {
+          openOnClick: false,
+          autolink: true,
+        },
+      }),
       TextStyle,
       Color,
+      SmartHighlight,
+      PreserveEmptyTaskItemOnEnter,
+      ResetMarksOnEnter,
+      ListTabIndent,
+      Table.configure({ resizable: false }),
+      TableRow,
+      TableHeader,
+      TableCell,
+      TaskList,
+      TaskItem.configure({ nested: true }),
+      Image.configure({ inline: false }),
       Placeholder.configure({ placeholder: '在这里写博客正文，粘贴图片会自动上传到 WordPress 媒体库…' }),
     ],
     content: '',
+    shouldRerenderOnTransaction: true,
     onUpdate: () => {
       if (!loadingContentRef.current) setDirty(true);
     },
     editorProps: {
-      attributes: { class: 'note-prosemirror blog-prosemirror' },
+      attributes: { class: 'ink-prose blog-prosemirror' },
       handlePaste: (_view, event) => {
         const items = event.clipboardData?.items;
         if (!items) return false;
@@ -1068,104 +1087,97 @@ export const BlogWorkspace: React.FC<Props> = ({
                 {dirty && <span className="blog-pane-dirty-dot" title="有未同步修改" />}
               </div>
             </div>
-            <div className="blog-toolbar">
-              <div className="blog-fmt-group">
-                <button type="button" title="撤销" disabled={!editor?.can().undo()} onClick={() => editor?.chain().focus().undo().run()}><Undo2 size={14} /></button>
-                <button type="button" title="重做" disabled={!editor?.can().redo()} onClick={() => editor?.chain().focus().redo().run()}><Redo2 size={14} /></button>
-                <span className="blog-tb-sep" />
-                <button type="button" title="二级标题 (H2)" className={editor?.isActive('heading', { level: 2 }) ? 'active' : ''} onClick={() => editor?.chain().focus().toggleHeading({ level: 2 }).run()}><Heading2 size={14} /></button>
-                <button type="button" title="三级标题 (H3)" className={editor?.isActive('heading', { level: 3 }) ? 'active' : ''} onClick={() => editor?.chain().focus().toggleHeading({ level: 3 }).run()}><Heading3 size={14} /></button>
-                <span className="blog-tb-sep" />
-                <button type="button" title="加粗" className={editor?.isActive('bold') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleBold().run()}><Bold size={14} /></button>
-                <button type="button" title="斜体" className={editor?.isActive('italic') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleItalic().run()}><Italic size={14} /></button>
-                <button type="button" title="下划线" className={editor?.isActive('underline') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleUnderline().run()}><UnderlineIcon size={14} /></button>
-                <button type="button" title="删除线" className={editor?.isActive('strike') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleStrike().run()}><Strikethrough size={14} /></button>
-                <button type="button" title="行内代码" className={editor?.isActive('code') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleCode().run()}><Code size={14} /></button>
-                <button type="button" title="荧光高亮" className={editor?.isActive('highlight') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleHighlight({ color: '#fef08a' }).run()}><Highlighter size={14} /></button>
-                <button type="button" title="清除格式" onClick={() => editor?.chain().focus().unsetAllMarks().clearNodes().run()}><RemoveFormatting size={14} /></button>
-                <span className="blog-tb-sep" />
-                <button type="button" title="无序列表" className={editor?.isActive('bulletList') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleBulletList().run()}><List size={14} /></button>
-                <button type="button" title="有序列表" className={editor?.isActive('orderedList') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleOrderedList().run()}><ListOrdered size={14} /></button>
-                <button type="button" title="引用" className={editor?.isActive('blockquote') ? 'active' : ''} onClick={() => editor?.chain().focus().toggleBlockquote().run()}><Quote size={14} /></button>
-                <button type="button" title="分割线" onClick={() => editor?.chain().focus().setHorizontalRule().run()}><Minus size={14} /></button>
-                <span className="blog-tb-sep" />
-                <button type="button" title="上传图片到博客" onClick={() => fileInputRef.current?.click()}><ImagePlus size={14} /></button>
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept="image/*"
-                  multiple
-                  hidden
-                  onChange={(e) => {
-                    const files = e.target.files ? Array.from(e.target.files) : [];
-                    if (files.length) void uploadAndInsertImages(files);
-                    e.target.value = '';
-                  }}
-                />
-              </div>
-
-              <div className="blog-action-group">
-                {savedNotice && (
-                  <span className="blog-saved-flash">
-                    <Check size={12} />
-                    {savedNotice}
-                  </span>
-                )}
-                {postLink && window.desktopBridge?.openExternalUrl && (
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              hidden
+              onChange={(e) => {
+                const files = e.target.files ? Array.from(e.target.files) : [];
+                if (files.length) void uploadAndInsertImages(files);
+                e.target.value = '';
+              }}
+            />
+            <EditorToolbar
+              editor={editor}
+              lastHighlightColor={lastHighlightColor}
+              lastTextColor={lastTextColor}
+              onHighlightColorChange={onHighlightColorChange}
+              onTextColorChange={onTextColorChange}
+              onInsertImages={() => fileInputRef.current?.click()}
+              onToast={onToast}
+              headingLevels={[2, 3, 4]}
+              hideBrush
+              hideAi
+              hideTimestamp
+              insertImageLabel="插图"
+              insertImageTitle={`上传图片到 WordPress 媒体库（也支持直接 ${modCombo('V')} 粘贴截图）`}
+              rightSlot={
+                <div className="blog-action-group">
+                  {savedNotice && (
+                    <span className="blog-saved-flash">
+                      <Check size={12} />
+                      {savedNotice}
+                    </span>
+                  )}
+                  {postLink && window.desktopBridge?.openExternalUrl && (
+                    <button
+                      type="button"
+                      className="blog-tb-ico"
+                      title="在浏览器中查看线上文章"
+                      onClick={() => void window.desktopBridge!.openExternalUrl(postLink)}
+                    >
+                      <ExternalLink size={14} />
+                    </button>
+                  )}
+                  {activeView.id !== 'new' && (
+                    <button
+                      type="button"
+                      className="blog-tb-ico is-danger"
+                      title="移入 WordPress 回收站"
+                      onClick={requestDeletePost}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className="blog-tb-ico"
-                    title="在浏览器中查看线上文章"
-                    onClick={() => void window.desktopBridge!.openExternalUrl(postLink)}
+                    className="blog-tb-pill"
+                    disabled={saving || (!dirty && status === 'draft' && activeView.id !== 'new')}
+                    title={!dirty && status === 'draft' && activeView.id !== 'new' ? '草稿未修改' : '保存为草稿'}
+                    onClick={() => void handleSavePost('draft')}
                   >
-                    <ExternalLink size={14} />
+                    存稿
                   </button>
-                )}
-                {activeView.id !== 'new' && (
                   <button
                     type="button"
-                    className="blog-tb-ico is-danger"
-                    title="移入 WordPress 回收站"
-                    onClick={requestDeletePost}
+                    className={`blog-tb-pill${dirty || activeView.id === 'new' || status !== 'publish' ? ' is-primary' : ' is-synced'}`}
+                    disabled={saving || (!dirty && status === 'publish' && activeView.id !== 'new')}
+                    title={
+                      !dirty && status === 'publish' && activeView.id !== 'new'
+                        ? '当前内容已与线上一致，无须更新'
+                        : status === 'publish' && activeView.id !== 'new'
+                          ? '推送修改到线上文章'
+                          : '发布为公开文章'
+                    }
+                    onClick={() => void handleSavePost('publish')}
                   >
-                    <Trash2 size={14} />
+                    {saving ? <Loader2 size={12} className="spin" /> : dirty || status !== 'publish' || activeView.id === 'new' ? <Send size={12} /> : <Check size={12} />}
+                    <span>
+                      {status === 'publish' && activeView.id !== 'new'
+                        ? dirty
+                          ? '更新'
+                          : '已同步'
+                        : '发布'}
+                    </span>
                   </button>
-                )}
-                <button
-                  type="button"
-                  className="blog-tb-pill"
-                  disabled={saving || (!dirty && status === 'draft' && activeView.id !== 'new')}
-                  title={!dirty && status === 'draft' && activeView.id !== 'new' ? '草稿未修改' : '保存为草稿'}
-                  onClick={() => void handleSavePost('draft')}
-                >
-                  存稿
-                </button>
-                <button
-                  type="button"
-                  className={`blog-tb-pill${dirty || activeView.id === 'new' || status !== 'publish' ? ' is-primary' : ' is-synced'}`}
-                  disabled={saving || (!dirty && status === 'publish' && activeView.id !== 'new')}
-                  title={
-                    !dirty && status === 'publish' && activeView.id !== 'new'
-                      ? '当前内容已与线上一致，无须更新'
-                      : status === 'publish' && activeView.id !== 'new'
-                        ? '推送修改到线上文章'
-                        : '发布为公开文章'
-                  }
-                  onClick={() => void handleSavePost('publish')}
-                >
-                  {saving ? <Loader2 size={12} className="spin" /> : dirty || status !== 'publish' || activeView.id === 'new' ? <Send size={12} /> : <Check size={12} />}
-                  <span>
-                    {status === 'publish' && activeView.id !== 'new'
-                      ? dirty
-                        ? '更新'
-                        : '已同步'
-                      : '发布'}
-                  </span>
-                </button>
-              </div>
-            </div>
+                </div>
+              }
+            />
 
             <div
+              ref={editorScrollRef}
               className="blog-editor-scroll"
               onMouseDown={(e) => {
                 if (!editor || e.button !== 0) return;
@@ -1207,6 +1219,8 @@ export const BlogWorkspace: React.FC<Props> = ({
                 <EditorContent editor={editor} />
               </div>
             </div>
+
+            <TableControls editor={editor} scrollContainerRef={editorScrollRef} />
 
             <div className="editor-footer">
               <div className="footer-left">
