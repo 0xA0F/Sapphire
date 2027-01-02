@@ -16,20 +16,38 @@ const IGNORED_EXACT = new Set([
   '.stignore',
 ]);
 
-const IGNORED_TOP_DIRS = new Set(['backups', 'note_images', '.stfolder', '.git', 'node_modules']);
+const IGNORED_TOP_DIRS = new Set(['.trash', 'backups', 'note_images', '.stfolder', '.git', 'node_modules']);
+
+function normalizeSyncRel(rel) {
+  return String(rel || '')
+    .normalize('NFC')
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '');
+}
 
 function isIgnoredRel(rel) {
   if (!rel || typeof rel !== 'string') return true;
-  const norm = rel.replace(/\\/g, '/').replace(/^\/+/, '');
-  if (!norm || norm.includes('..')) return true;
+  if (rel.includes('\x00')) return true;
+  const norm = normalizeSyncRel(rel);
+  if (!norm || norm.includes('..') || /^[a-zA-Z]:/.test(norm)) return true;
   const parts = norm.split('/');
+  if (parts.some((p) => !p || p === '.' || p === '..')) return true;
   const base = parts[parts.length - 1];
   if (IGNORED_EXACT.has(norm)) return true;
   if (IGNORED_TOP_DIRS.has(parts[0])) return true;
   if (base.startsWith('user_notes.db')) return true;
   if (base === '.DS_Store' || base === 'Thumbs.db' || base === 'desktop.ini' || base === '.stignore') return true;
-  if (base.startsWith('._') || base.includes('.sapphire.tmp-')) return true;
+  if (base.startsWith('._') || base.includes('.sapphire.tmp-') || base.includes('.sync-tmp-')) return true;
   return false;
+}
+
+function resolveInsideVault(vaultDir, rel) {
+  const root = path.resolve(vaultDir);
+  const target = path.resolve(root, rel);
+  if (target !== root && !target.startsWith(root + path.sep)) {
+    throw new Error(`非法同步路径：${rel}`);
+  }
+  return target;
 }
 
 function sha256File(filePath) {
@@ -232,7 +250,18 @@ class SyncManager {
   writeSnapshot(vaultDir, snap) {
     const fp = this.getStateFile(vaultDir);
     fs.mkdirSync(this.userDataDir, { recursive: true });
-    fs.writeFileSync(fp, JSON.stringify(snap, null, 2));
+    const tmp = `${fp}.tmp-${process.pid}-${Date.now()}`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(snap, null, 2), 'utf8');
+      fs.renameSync(tmp, fp);
+    } catch {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {
+        // ignore
+      }
+      fs.writeFileSync(fp, JSON.stringify(snap, null, 2), 'utf8');
+    }
   }
 
   scanLocal(vaultDir, prevSnap = {}) {
@@ -246,7 +275,9 @@ class SyncManager {
         return;
       }
       for (const ent of entries) {
-        const rel = relBase ? `${relBase}/${ent.name}` : ent.name;
+        if (ent.isSymbolicLink()) continue;
+        const cleanName = ent.name.normalize('NFC');
+        const rel = relBase ? `${relBase}/${cleanName}` : cleanName;
         if (isIgnoredRel(rel)) continue;
         const full = path.join(dir, ent.name);
         if (ent.isDirectory()) {
@@ -454,38 +485,47 @@ class SyncManager {
   }
 
   async downloadFile(serverUrl, token, vaultDir, rel) {
+    const cleanRel = normalizeSyncRel(rel);
+    if (isIgnoredRel(cleanRel)) throw new Error(`拒绝下载非法路径：${rel}`);
+    const target = resolveInsideVault(vaultDir, cleanRel);
     const res = await httpRequest({
-      url: `${serverUrl}/v1/file?path=${encodeURIComponent(rel)}`,
+      url: `${serverUrl}/v1/file?path=${encodeURIComponent(cleanRel)}`,
       method: 'GET',
       headers: { Authorization: `Bearer ${token}` },
       timeoutMs: 60000,
     });
     if (res.status !== 200) {
-      throw new Error(`下载失败 ${rel} (HTTP ${res.status})`);
+      throw new Error(`下载失败 ${cleanRel} (HTTP ${res.status})`);
     }
-    const sha = String(res.headers['x-sapphire-sha256'] || '');
+    const expectedSha = String(res.headers['x-sapphire-sha256'] || '').trim().toLowerCase();
+    const actualSha = crypto.createHash('sha256').update(res.body).digest('hex');
+    if (expectedSha && expectedSha !== actualSha) {
+      throw new Error(`下载校验失败（SHA-256 不一致）：${cleanRel}`);
+    }
     const mtimeMs = Number(res.headers['x-sapphire-mtime'] || 0) || Date.now();
-    const target = path.join(vaultDir, rel);
     atomicWriteBuffer(target, res.body, mtimeMs);
     return {
-      path: rel,
+      path: cleanRel,
       size: res.body.length,
       mtimeMs,
-      sha256: sha || sha256File(target),
+      sha256: actualSha,
     };
   }
 
   async uploadFile(serverUrl, token, vaultDir, rel, localMeta, baseSha) {
-    const full = path.join(vaultDir, rel);
+    const cleanRel = normalizeSyncRel(rel);
+    const full = resolveInsideVault(vaultDir, cleanRel);
     const body = fs.readFileSync(full);
+    const bodySha = crypto.createHash('sha256').update(body).digest('hex');
     const headers = {
       Authorization: `Bearer ${token}`,
       'Content-Type': 'application/octet-stream',
       'X-Sapphire-Mtime': String(localMeta.mtimeMs),
+      'X-Sapphire-Content-Sha256': bodySha,
     };
     if (baseSha) headers['X-Sapphire-Base-Sha256'] = baseSha;
     const res = await httpRequest({
-      url: `${serverUrl}/v1/file?path=${encodeURIComponent(rel)}`,
+      url: `${serverUrl}/v1/file?path=${encodeURIComponent(cleanRel)}`,
       method: 'PUT',
       headers,
       body,
@@ -495,16 +535,16 @@ class SyncManager {
       return { conflict: true };
     }
     if (res.status !== 200) {
-      throw new Error(`上传失败 ${rel} (HTTP ${res.status})`);
+      throw new Error(`上传失败 ${cleanRel} (HTTP ${res.status})`);
     }
     const json = JSON.parse(res.body.toString('utf8'));
     return {
       conflict: false,
       meta: {
-        path: rel,
-        size: json.size ?? localMeta.size,
+        path: cleanRel,
+        size: json.size ?? body.length,
         mtimeMs: json.mtimeMs ?? localMeta.mtimeMs,
-        sha256: json.sha256 ?? localMeta.sha256,
+        sha256: json.sha256 ?? bodySha,
       },
     };
   }
@@ -567,12 +607,25 @@ class SyncManager {
       const manifest = JSON.parse(manifestRes.body.toString('utf8'));
       const remoteMap = {};
       for (const f of manifest.files || []) {
-        if (!isIgnoredRel(f.path)) remoteMap[f.path] = f;
+        const cleanRel = normalizeSyncRel(f.path);
+        if (!isIgnoredRel(cleanRel)) remoteMap[cleanRel] = { ...f, path: cleanRel };
       }
-      const tombstones = manifest.tombstones || {};
-      const prevSnap = this.readSnapshot(vaultDir);
+      const tombstones = {};
+      for (const [k, v] of Object.entries(manifest.tombstones || {})) {
+        const cleanKey = normalizeSyncRel(k);
+        if (cleanKey) tombstones[cleanKey] = Number(v) || 0;
+      }
+      const rawPrevSnap = this.readSnapshot(vaultDir);
+      const prevSnap = {};
+      for (const [k, v] of Object.entries(rawPrevSnap)) {
+        const cleanKey = normalizeSyncRel(k);
+        if (cleanKey && !isIgnoredRel(cleanKey)) prevSnap[cleanKey] = { ...v, path: cleanKey };
+      }
       const localMap = this.scanLocal(vaultDir, prevSnap);
+      // Track live progressive snapshot so mid-sync errors never lose already-synced file baselines
+      const workingSnap = { ...prevSnap };
       const nextSnap = {};
+      let partialMutations = false;
 
       const allPaths = new Set([
         ...Object.keys(localMap),
@@ -580,6 +633,7 @@ class SyncManager {
         ...Object.keys(prevSnap),
       ]);
 
+      try {
       for (const rel of allPaths) {
         if (isIgnoredRel(rel)) continue;
         const loc = localMap[rel];
@@ -589,7 +643,9 @@ class SyncManager {
         // Case 1: Both exist
         if (loc && rem) {
           if (loc.sha256 === rem.sha256) {
-            nextSnap[rel] = { path: rel, sha256: loc.sha256, mtimeMs: loc.mtimeMs, size: loc.size };
+            const m = { path: rel, sha256: loc.sha256, mtimeMs: loc.mtimeMs, size: loc.size };
+            nextSnap[rel] = m;
+            workingSnap[rel] = m;
             continue;
           }
           const locChanged = !base || loc.sha256 !== base.sha256;
@@ -601,35 +657,47 @@ class SyncManager {
               const conflictRel = this.saveConflictCopy(vaultDir, rel);
               const dl = await this.downloadFile(cfg.serverUrl, cfg.token, vaultDir, rel);
               nextSnap[rel] = dl;
+              workingSnap[rel] = dl;
               if (conflictRel) {
                 const cMeta = { path: conflictRel, size: fs.statSync(path.join(vaultDir, conflictRel)).size, mtimeMs: Date.now(), sha256: sha256File(path.join(vaultDir, conflictRel)) };
                 await this.uploadFile(cfg.serverUrl, cfg.token, vaultDir, conflictRel, cMeta, '');
                 nextSnap[conflictRel] = cMeta;
+                workingSnap[conflictRel] = cMeta;
               }
               conflicts++;
               remoteChanged = true;
+              partialMutations = true;
             } else {
               nextSnap[rel] = up.meta;
+              workingSnap[rel] = up.meta;
               uploaded++;
+              partialMutations = true;
             }
           } else if (!locChanged && remChanged) {
             const dl = await this.downloadFile(cfg.serverUrl, cfg.token, vaultDir, rel);
             nextSnap[rel] = dl;
+            workingSnap[rel] = dl;
             downloaded++;
             remoteChanged = true;
+            partialMutations = true;
           } else {
             // Both modified -> preserve local conflict copy & pull server copy
             const conflictRel = this.saveConflictCopy(vaultDir, rel);
             const dl = await this.downloadFile(cfg.serverUrl, cfg.token, vaultDir, rel);
             nextSnap[rel] = dl;
+            workingSnap[rel] = dl;
             if (conflictRel) {
               const cFull = path.join(vaultDir, conflictRel);
               const cMeta = { path: conflictRel, size: fs.statSync(cFull).size, mtimeMs: Date.now(), sha256: sha256File(cFull) };
               const upc = await this.uploadFile(cfg.serverUrl, cfg.token, vaultDir, conflictRel, cMeta, '');
-              if (!upc.conflict) nextSnap[conflictRel] = upc.meta;
+              if (!upc.conflict) {
+                nextSnap[conflictRel] = upc.meta;
+                workingSnap[conflictRel] = upc.meta;
+              }
             }
             conflicts++;
             remoteChanged = true;
+            partialMutations = true;
           }
           continue;
         }
@@ -640,13 +708,17 @@ class SyncManager {
           const deletedOnServer = Boolean(base && tombMs > 0 && loc.sha256 === base.sha256);
           if (deletedOnServer) {
             this.moveLocalToTrash(vaultDir, rel);
+            delete workingSnap[rel];
             deletedLocal++;
             remoteChanged = true;
+            partialMutations = true;
           } else {
             const up = await this.uploadFile(cfg.serverUrl, cfg.token, vaultDir, rel, loc, '');
             if (!up.conflict) {
               nextSnap[rel] = up.meta;
+              workingSnap[rel] = up.meta;
               uploaded++;
+              partialMutations = true;
             }
           }
           continue;
@@ -660,22 +732,39 @@ class SyncManager {
             if (del.conflict) {
               const dl = await this.downloadFile(cfg.serverUrl, cfg.token, vaultDir, rel);
               nextSnap[rel] = dl;
+              workingSnap[rel] = dl;
               downloaded++;
               remoteChanged = true;
+              partialMutations = true;
             } else {
+              delete workingSnap[rel];
               deletedRemote++;
+              partialMutations = true;
             }
           } else {
             // New on server or modified after local delete -> download
             const dl = await this.downloadFile(cfg.serverUrl, cfg.token, vaultDir, rel);
             nextSnap[rel] = dl;
+            workingSnap[rel] = dl;
             downloaded++;
             remoteChanged = true;
+            partialMutations = true;
           }
           continue;
         }
 
         // Case 4: Gone on both sides -> drop from snapshot
+        delete workingSnap[rel];
+      }
+      } catch (loopErr) {
+        if (partialMutations) {
+          try {
+            this.writeSnapshot(vaultDir, workingSnap);
+          } catch {
+            // ignore snapshot write error
+          }
+        }
+        throw loopErr;
       }
 
       // Zero SSD writes when nothing actually changed!

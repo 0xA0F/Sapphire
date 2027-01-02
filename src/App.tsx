@@ -1137,6 +1137,27 @@ export const App: React.FC = () => {
     const offSync = window.desktopBridge?.onSyncUpdated?.(() => {
       void fetchTree();
       poll();
+      // Refresh any currently open note tabs from disk so NoteEditor stays synced with remote pulls
+      const openNoteIds = Array.from(
+        new Set(tabsRef.current.filter((t) => t.kind === 'note').map((t) => t.noteId))
+      );
+      for (const nid of openNoteIds) {
+        void api
+          .getNote(nid)
+          .then((fresh) => {
+            if (!mounted || !fresh) return;
+            setNoteCache((prev) => {
+              const cur = prev.get(nid);
+              if (cur && cur.updated_at === fresh.updated_at && cur.html === fresh.html && cur.markdown === fresh.markdown) {
+                return prev;
+              }
+              const next = new Map(prev);
+              next.set(nid, fresh);
+              return next;
+            });
+          })
+          .catch(() => {});
+      }
     });
     return () => {
       mounted = false;

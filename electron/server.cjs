@@ -3,8 +3,11 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { URL } = require('node:url');
 const { ALLOWED_IMAGE_EXT, MIME_MAP } = require('./db.cjs');
+
+const ALLOWED_MD_OPEN_EXT = new Set(['.md', '.markdown', '.txt', '.mdown', '.excalidraw']);
 
 const STATIC_MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -29,6 +32,18 @@ function isLocalOrigin(origin) {
   return /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin);
 }
 
+function isLocalHostHeader(hostHeader) {
+  if (!hostHeader) return true;
+  return /^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(String(hostHeader).trim());
+}
+
+function timingSafeEqualStr(a, b) {
+  const ba = Buffer.from(String(a || ''), 'utf8');
+  const bb = Buffer.from(String(b || ''), 'utf8');
+  if (ba.length === 0 || ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
 function serveFileWithEtag(req, res, info) {
   let stat;
   try {
@@ -38,10 +53,18 @@ function serveFileWithEtag(req, res, info) {
   }
   const etag = `W/"${stat.size}-${Math.trunc(stat.mtimeMs)}"`;
   const ifNoneMatch = String(req.headers['if-none-match'] || '').trim();
+  const extraSecurityHeaders =
+    info.ext === '.svg' || info.mime === 'image/svg+xml'
+      ? {
+          'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+          'X-Content-Type-Options': 'nosniff',
+        }
+      : { 'X-Content-Type-Options': 'nosniff' };
   if (ifNoneMatch && (ifNoneMatch === etag || ifNoneMatch.split(',').some((s) => s.trim() === etag))) {
     res.writeHead(304, {
       ETag: etag,
       'Cache-Control': 'no-cache, must-revalidate',
+      ...extraSecurityHeaders,
     });
     res.end();
     return;
@@ -50,6 +73,7 @@ function serveFileWithEtag(req, res, info) {
     'Content-Type': info.mime,
     ETag: etag,
     'Cache-Control': 'no-cache, must-revalidate',
+    ...extraSecurityHeaders,
   });
   fs.createReadStream(info.filePath).pipe(res);
 }
@@ -95,8 +119,13 @@ function readJsonBody(req, maxBytes = 40 * 1024 * 1024) {
 
 function resolveSafeLocalAsset(baseDir, relPath) {
   if (!baseDir || !relPath) return null;
-  // Support absolute file paths if inside baseDir, or relative paths
-  const cleanRel = decodeURIComponent(String(relPath)).replace(/^file:\/\/\/?/i, '');
+  let cleanRel;
+  try {
+    cleanRel = decodeURIComponent(String(relPath)).replace(/^file:\/\/\/?/i, '');
+  } catch {
+    return null;
+  }
+  if (!cleanRel || cleanRel.includes('\x00')) return null;
   const resolvedBase = path.resolve(baseDir);
   const candidate = path.isAbsolute(cleanRel)
     ? path.resolve(cleanRel)
@@ -106,12 +135,20 @@ function resolveSafeLocalAsset(baseDir, relPath) {
   if (!ALLOWED_IMAGE_EXT.has(ext)) return null;
   if (!fs.existsSync(candidate)) return null;
 
-  // Allow assets inside baseDir OR sibling parent (e.g., docs/preview.png when README is in root)
-  const relToBase = path.relative(resolvedBase, candidate);
-  if (relToBase.startsWith('..') && !path.isAbsolute(cleanRel)) {
+  // Strictly require the resolved asset (including symlink targets) to reside inside resolvedBase
+  let realBase;
+  let realCandidate;
+  try {
+    realBase = fs.realpathSync(resolvedBase);
+    realCandidate = fs.realpathSync(candidate);
+  } catch {
     return null;
   }
-  return { filePath: candidate, ext, mime: MIME_MAP[ext] || 'application/octet-stream' };
+  const relToBase = path.relative(realBase, realCandidate);
+  if (!relToBase || relToBase.startsWith('..') || path.isAbsolute(relToBase)) {
+    return null;
+  }
+  return { filePath: realCandidate, ext, mime: MIME_MAP[ext] || 'application/octet-stream' };
 }
 
 function resolveChatCompletionsUrl(rawBaseUrl) {
@@ -168,7 +205,8 @@ function mergeAiConfig(saved, override) {
   return { provider, apiKey, baseUrl, model };
 }
 
-function createNotebookServer(dbOrController, distDir) {
+function createNotebookServer(dbOrController, distDir, options = {}) {
+  const sessionToken = typeof options.sessionToken === 'string' ? options.sessionToken : '';
   const storageController =
     dbOrController && typeof dbOrController.getDb === 'function'
       ? dbOrController
@@ -183,11 +221,18 @@ function createNotebookServer(dbOrController, distDir) {
 
   const server = http.createServer(async (req, res) => {
     const db = storageController.getDb();
+    const rawHost = req.headers.host || '127.0.0.1';
+    if (!isLocalHostHeader(rawHost)) {
+      return sendJson(res, 403, { error: 'Forbidden host' });
+    }
     const origin = req.headers.origin;
+    if (origin && !isLocalOrigin(origin)) {
+      return sendJson(res, 403, { error: 'Forbidden origin' });
+    }
     if (origin && isLocalOrigin(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Sapphire-Token');
     }
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
@@ -195,9 +240,27 @@ function createNotebookServer(dbOrController, distDir) {
       return;
     }
 
-    const host = req.headers.host || '127.0.0.1';
+    const host = rawHost;
     const url = new URL(req.url || '/', `http://${host}`);
     const pathname = url.pathname;
+
+    // Require per-launch session token & JSON Content-Type for API routes (blocks CSRF & cross-app access)
+    if (pathname.startsWith('/api/') && pathname !== '/api/local-asset') {
+      if (sessionToken) {
+        const providedToken = req.headers['x-sapphire-token'];
+        if (!timingSafeEqualStr(providedToken, sessionToken)) {
+          return sendJson(res, 403, { error: 'Unauthorized local API request' });
+        }
+      }
+      if (['POST', 'PUT', 'PATCH'].includes(req.method || '')) {
+        const ct = String(req.headers['content-type'] || '').toLowerCase();
+        const cl = Number(req.headers['content-length'] || 0);
+        const hasBody = cl > 0 || Boolean(req.headers['transfer-encoding']);
+        if ((ct && !ct.includes('application/json')) || (hasBody && !ct.includes('application/json'))) {
+          return sendJson(res, 415, { error: 'Content-Type must be application/json' });
+        }
+      }
+    }
 
     try {
       // ===== Health =====
@@ -471,13 +534,18 @@ function createNotebookServer(dbOrController, distDir) {
         if (!fp || !fs.existsSync(fp)) {
           return sendJson(res, 404, { error: '文件不存在: ' + fp });
         }
-        const stat = fs.statSync(fp);
+        const resolved = path.resolve(fp);
+        const ext = path.extname(resolved).toLowerCase();
+        if (!ALLOWED_MD_OPEN_EXT.has(ext)) {
+          return sendJson(res, 400, { error: '仅支持打开 Markdown、Excalidraw 或纯文本文件' });
+        }
+        const stat = fs.statSync(resolved);
         if (!stat.isFile()) return sendJson(res, 400, { error: '路径不是文件' });
-        const content = fs.readFileSync(fp, 'utf8');
+        const content = fs.readFileSync(resolved, 'utf8');
         return sendJson(res, 200, {
-          filePath: path.resolve(fp),
-          fileName: path.basename(fp),
-          baseDir: path.dirname(path.resolve(fp)),
+          filePath: resolved,
+          fileName: path.basename(resolved),
+          baseDir: path.dirname(resolved),
           content,
         });
       }

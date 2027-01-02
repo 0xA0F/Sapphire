@@ -2,9 +2,17 @@
 
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
+let cachedApiToken = '';
+try {
+  cachedApiToken = String(ipcRenderer.sendSync('notebook:getApiTokenSync') || '');
+} catch {
+  cachedApiToken = '';
+}
+
 contextBridge.exposeInMainWorld('desktopBridge', {
   isElectron: true,
   platform: process.platform,
+  apiToken: cachedApiToken,
   getServerInfo: () => ipcRenderer.invoke('notebook:getServerInfo'),
   openMdDialog: () => ipcRenderer.invoke('notebook:openMdDialog'),
   selectImagesDialog: () => ipcRenderer.invoke('notebook:selectImagesDialog'),

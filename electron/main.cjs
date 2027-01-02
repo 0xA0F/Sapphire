@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, screen, shell } = require('electron');
 const { VaultStore, ALLOWED_IMAGE_EXT, MIME_MAP } = require('./vault.cjs');
 const { createNotebookServer, listenWithFallback } = require('./server.cjs');
@@ -14,6 +15,7 @@ let notebookDb = null;
 let syncManager = null;
 let blogManager = null;
 let activePort = 8899;
+const sessionApiToken = crypto.randomBytes(32).toString('hex');
 
 function getDefaultDataDir() {
   return path.join(app.getPath('userData'), 'data');
@@ -444,6 +446,10 @@ function safeFileSlug(name) {
 }
 
 function registerIpc() {
+  ipcMain.on('notebook:getApiTokenSync', (event) => {
+    event.returnValue = sessionApiToken;
+  });
+
   ipcMain.handle('notebook:getServerInfo', () => ({
     port: activePort,
     origin: `http://127.0.0.1:${activePort}`,
@@ -572,7 +578,12 @@ function registerIpc() {
       width: 1128,
       height: 900,
       show: false,
-      webPreferences: { offscreen: false, contextIsolation: true },
+      webPreferences: {
+        offscreen: false,
+        contextIsolation: true,
+        nodeIntegration: false,
+        javascript: false,
+      },
     });
     try {
       await pdfWin.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(fullHtml)}`);
@@ -853,6 +864,15 @@ function applyCustomImageWidths(html) {
   });
 }
 
+function sanitizeExportHtml(html) {
+  return String(html || '')
+    .replace(/<script\b[\s\S]*?<\/script>/gi, '')
+    .replace(/<(iframe|object|embed|form|base)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<(iframe|object|embed|base)\b[^>]*\/?>/gi, '')
+    .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/\b(href|src)\s*=\s*(["'])\s*javascript:[^"']*\2/gi, '$1="#"');
+}
+
 function buildStandaloneHtml(title, bodyHtml, opts = {}) {
   const escTitle = String(title || '').replace(/[<>&"]/g, (c) =>
     ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c])
@@ -865,7 +885,7 @@ function buildStandaloneHtml(title, bodyHtml, opts = {}) {
     createdStr || updatedStr
       ? `<div class="doc-meta">${createdStr ? `<span>创建 ${createdStr}</span>` : ''}${createdStr && updatedStr ? '<span>·</span>' : ''}${updatedStr ? `<span>更新 ${updatedStr}</span>` : ''}</div>`
       : '';
-  const processedBody = applyCustomImageWidths(String(bodyHtml || ''));
+  const processedBody = applyCustomImageWidths(sanitizeExportHtml(bodyHtml));
 
   return `<!doctype html>
 <html lang="zh-CN">
@@ -1238,7 +1258,7 @@ if (!gotSingleInstanceLock) {
       },
     });
     const storageController = buildStorageController();
-    server = createNotebookServer(storageController, getDistDir());
+    server = createNotebookServer(storageController, getDistDir(), { sessionToken: sessionApiToken });
     activePort = await listenWithFallback(server, '127.0.0.1', 8899, 8920);
     console.log(`[Sapphire] Local server ready at http://127.0.0.1:${activePort}`);
     console.log(`[Sapphire] Data directory: ${notebookDb.dataDir}`);

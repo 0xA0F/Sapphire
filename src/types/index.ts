@@ -346,6 +346,7 @@ export interface StorageChangeResult {
 export interface DesktopBridge {
   isElectron: boolean;
   platform: string;
+  apiToken?: string;
   getServerInfo: () => Promise<{ port: number; origin: string; dataDir: string }>;
   openMdDialog: () => Promise<OpenMdResult | null>;
   selectImagesDialog: () => Promise<ImageUploadResult[]>;

@@ -2762,6 +2762,7 @@ export const BrushModal: React.FC<Props> = ({
     const elementsAtStart = JSON.parse(JSON.stringify(elementsRef.current));
     const boardAtStart = boardModeRef.current;
     savingRef.current = true;
+    let retriggerFinalCloseSave = false;
     if (silent) setAutoSaving(true);
     else setSaving(true);
     try {
@@ -2799,11 +2800,11 @@ export const BrushModal: React.FC<Props> = ({
         boardMode: boardModeRef.current,
         elements: elementsRef.current,
       });
-      if (currentSnapshot === snapshotAtStart) {
+      const changedDuringSave = currentSnapshot !== snapshotAtStart;
+      if (!changedDuringSave) {
         markDirty(false);
       } else {
         markDirty(true);
-        scheduleAutoSave(900);
       }
 
       request.onSaved({
@@ -2813,6 +2814,18 @@ export const BrushModal: React.FC<Props> = ({
         replaceExisting,
       });
 
+      const shouldClose = closeAfter || pendingCloseAfterSaveRef.current;
+      if (shouldClose && changedDuringSave) {
+        // User drew additional strokes while an auto-save was in flight; flush one final save after finally resets savingRef
+        pendingCloseAfterSaveRef.current = false;
+        retriggerFinalCloseSave = true;
+        return;
+      }
+
+      if (changedDuringSave) {
+        scheduleAutoSave(900);
+      }
+
       if (!silent) {
         if (request.mode === 'edit-drawing') {
           onToast(closeAfter ? '已保存并关闭' : '绘图已保存');
@@ -2821,7 +2834,6 @@ export const BrushModal: React.FC<Props> = ({
         }
       }
 
-      const shouldClose = closeAfter || pendingCloseAfterSaveRef.current;
       pendingCloseAfterSaveRef.current = false;
       if (shouldClose) {
         onClose();
@@ -2833,6 +2845,9 @@ export const BrushModal: React.FC<Props> = ({
       savingRef.current = false;
       setAutoSaving(false);
       setSaving(false);
+    }
+    if (retriggerFinalCloseSave) {
+      void handleSaveRef.current(replaceExisting, { closeAfter: true, silent: false });
     }
   };
   handleSaveRef.current = handleSave;

@@ -12,7 +12,7 @@ import {
   Eye,
 } from 'lucide-react';
 import type { AiConfig, BrushModalRequest, ImageSizePreset, MediaViewportState, Note, SyncStatus } from '../types';
-import { api, buildNoteBrowserUrl, extractImageNames } from '../services/api';
+import { api, buildNoteBrowserUrl, extractImageNames, getLocalAuthHeaders } from '../services/api';
 import { markdownToTipTapHtml, tipTapHtmlToMarkdown } from '../services/markdown';
 import { buildEditorExtensions, type NoteImageCallbacks } from '../editor/extensions';
 import { EditorToolbar } from './EditorToolbar';
@@ -379,7 +379,7 @@ export const NoteEditor: React.FC<Props> = ({
       scheduleSave();
     },
     onBlur: () => {
-      if (saveState === 'dirty') {
+      if (dirtyRef.current) {
         void flushSave();
       }
     },
@@ -433,6 +433,26 @@ export const NoteEditor: React.FC<Props> = ({
     }
   }, [note.note_id]);
 
+  // Refresh open editor when cloud sync pulls newer content for this note (only if no local unsaved typing)
+  useEffect(() => {
+    if (dirtyRef.current || sourceModeRef.current || !editor) return;
+    const incomingHtml = note.html || (note.markdown ? markdownToTipTapHtml(note.markdown) : '<p></p>');
+    if (incomingHtml !== editor.getHTML()) {
+      loadingRef.current = true;
+      editor.commands.setContent(incomingHtml, { emitUpdate: false });
+      editor.view.dispatch(
+        editor.state.tr.setMeta('normalizeImgSplit', true).setMeta('addToHistory', false)
+      );
+      setWordCount(editor.getText().replace(/\s+/g, '').length);
+      setSavedTime(formatTime(note.updated_at));
+      setTitle(note.title);
+      setRemark(note.remark || '');
+      setTimeout(() => {
+        loadingRef.current = false;
+      }, 20);
+    }
+  }, [note.updated_at, note.html, note.markdown, editor]);
+
   // Keep toolbar Star/Pin synced when toggled from sidebar right-click menu
   useEffect(() => {
     setImportant(Boolean(note.important));
@@ -449,9 +469,9 @@ export const NoteEditor: React.FC<Props> = ({
     let plain = ed ? ed.getText() : '';
     if (sourceModeRef.current) {
       html = markdownToTipTapHtml(sourceTextRef.current);
-      const tmp = document.createElement('div');
-      tmp.innerHTML = html;
-      plain = (tmp.textContent || '').trim();
+      // Use DOMParser (inert document) so raw HTML like <img onerror> never executes in the renderer
+      const parsedDoc = new DOMParser().parseFromString(html, 'text/html');
+      plain = (parsedDoc.body.textContent || '').trim();
     }
     const imgNames = extractImageNames(html);
     return {
@@ -516,7 +536,7 @@ export const NoteEditor: React.FC<Props> = ({
     dirtyRef.current = false;
     void fetch(`/api/notes/${encodeURIComponent(noteIdRef.current)}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...getLocalAuthHeaders() },
       body: JSON.stringify(payload),
       keepalive: true,
     })

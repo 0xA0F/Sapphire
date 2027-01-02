@@ -1,4 +1,5 @@
 import type { AiActionId, AiConfig, AiProviderId } from '../types';
+import { getLocalAuthHeaders } from './api';
 
 export interface AiProviderPreset {
   id: AiProviderId;
@@ -282,7 +283,7 @@ export async function testAiConnection(config: AiConfig): Promise<{
 }> {
   const res = await fetch('/api/ai/test', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...getLocalAuthHeaders() },
     body: JSON.stringify(config),
   });
   const json = await res.json().catch(() => null);
@@ -306,7 +307,7 @@ export async function streamAiChat(params: {
   try {
     res = await fetch('/api/ai/chat', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...getLocalAuthHeaders() },
       body: JSON.stringify({ messages, temperature }),
       signal,
     });

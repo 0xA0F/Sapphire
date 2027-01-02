@@ -17,11 +17,17 @@ import type {
   SyncStatus,
 } from '../types';
 
+export function getLocalAuthHeaders(): Record<string, string> {
+  const tok = typeof window !== 'undefined' ? window.desktopBridge?.apiToken : '';
+  return tok ? { 'X-Sapphire-Token': tok } : {};
+}
+
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...options,
     headers: {
       'Content-Type': 'application/json',
+      ...getLocalAuthHeaders(),
       ...(options?.headers || {}),
     },
   });

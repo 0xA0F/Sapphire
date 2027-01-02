@@ -54,8 +54,36 @@ function nowIso() {
   return new Date().toISOString();
 }
 
+const SAFE_ASSET_NAME_RE = /^[a-zA-Z0-9._-]+$/;
+
+function isSafeAssetName(name) {
+  const s = String(name || '');
+  return Boolean(s && s !== '.' && s !== '..' && !s.includes('..') && SAFE_ASSET_NAME_RE.test(s));
+}
+
+function sameInode(a, b) {
+  if (!a || !b) return false;
+  try {
+    const sa = fs.statSync(a);
+    const sb = fs.statSync(b);
+    return sa.dev === sb.dev && sa.ino === sb.ino;
+  } catch {
+    return false;
+  }
+}
+
+function assertInsideDir(baseDir, targetPath, label = '路径') {
+  const root = path.resolve(baseDir);
+  const resolved = path.resolve(targetPath);
+  if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+    throw new Error(`非法${label}：越出笔记库范围`);
+  }
+  return resolved;
+}
+
 function sanitizeFileName(raw, fallback = '未命名笔记') {
   let s = String(raw || '')
+    .normalize('NFC')
     .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
     .replace(/\s+/g, ' ')
     .trim()
@@ -63,6 +91,32 @@ function sanitizeFileName(raw, fallback = '未命名笔记') {
     .slice(0, 80);
   if (!s || s === '.' || s === '..') s = fallback;
   return s;
+}
+
+function sanitizeFolderName(raw, fallback = '新建分组') {
+  const clean = sanitizeFileName(raw, fallback);
+  if (clean.startsWith('.') || SKIP_DIRS.has(clean) || SKIP_DIRS.has(clean.toLowerCase())) {
+    const err = new Error(`「${clean}」为系统保留目录名，请换一个分组名称`);
+    err.status = 400;
+    throw err;
+  }
+  return clean;
+}
+
+function detectMimeFromFile(filePath, fallbackMime) {
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(16);
+    const n = fs.readSync(fd, buf, 0, 16, 0);
+    fs.closeSync(fd);
+    if (n >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+    if (n >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+    if (n >= 4 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return 'image/gif';
+    if (n >= 12 && buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  } catch {
+    // ignore read errors
+  }
+  return fallbackMime;
 }
 
 function stripHtmlToPlain(html) {
@@ -125,9 +179,21 @@ function atomicWriteFile(filePath, content) {
   }
 }
 
+const YAML_BOOL_KEYS = new Set(['pinned', 'important']);
+const YAML_NUM_KEYS = new Set(['order']);
+
 function yamlEscape(val) {
   const s = String(val ?? '');
-  if (s === '' || /[:#\[\]{}&*!|>'"%@`\n\r]/.test(s) || /^\s|\s$/.test(s)) {
+  if (
+    s === '' ||
+    s === 'true' ||
+    s === 'false' ||
+    s === 'null' ||
+    s === '~' ||
+    /^-?\d+(\.\d+)?$/.test(s) ||
+    /[:#\[\]{}&*!|>'"%@`\n\r]/.test(s) ||
+    /^\s|\s$/.test(s)
+  ) {
     return JSON.stringify(s);
   }
   return s;
@@ -139,6 +205,8 @@ function serializeFrontmatter(meta) {
     if (v === undefined || v === null || v === '') continue;
     if (typeof v === 'boolean' || typeof v === 'number') {
       lines.push(`${k}: ${v}`);
+    } else if (Array.isArray(v) || (typeof v === 'object' && v !== null)) {
+      lines.push(`${k}: ${JSON.stringify(v)}`);
     } else {
       lines.push(`${k}: ${yamlEscape(v)}`);
     }
@@ -147,11 +215,8 @@ function serializeFrontmatter(meta) {
   return lines.join('\n');
 }
 
-function parseYamlValue(raw) {
+function parseYamlValue(raw, key = '') {
   const v = String(raw || '').trim();
-  if (v === 'true') return true;
-  if (v === 'false') return false;
-  if (/^-?\d+(\.\d+)?$/.test(v)) return Number(v);
   if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
     try {
       if (v.startsWith('"')) return JSON.parse(v);
@@ -160,6 +225,13 @@ function parseYamlValue(raw) {
       return v.slice(1, -1);
     }
   }
+  if (YAML_BOOL_KEYS.has(key)) {
+    if (v === 'true') return true;
+    if (v === 'false') return false;
+  }
+  if (YAML_NUM_KEYS.has(key) && /^-?\d+(\.\d+)?$/.test(v)) {
+    return Number(v);
+  }
   return v;
 }
 
@@ -167,13 +239,29 @@ function parseFrontmatter(content) {
   const text = String(content || '');
   const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
   if (!m) return { meta: {}, body: text };
+  const rawLines = m[1].split(/\r?\n/);
+  // Reject plain Markdown thematic breaks (`---` ... `---`) whose interior is not valid YAML
+  let hasAnyKey = false;
+  for (const line of rawLines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (/^[a-zA-Z0-9_.-]+\s*:/.test(line)) {
+      hasAnyKey = true;
+    } else if (/^\s+-\s/.test(line) || /^\s+/.test(line)) {
+      // allow indented YAML list/continuation lines
+    } else {
+      return { meta: {}, body: text };
+    }
+  }
+  if (!hasAnyKey) return { meta: {}, body: text };
+
   const meta = {};
-  for (const line of m[1].split(/\r?\n/)) {
+  for (const line of rawLines) {
+    if (!/^[a-zA-Z0-9_.-]+\s*:/.test(line)) continue;
     const idx = line.indexOf(':');
-    if (idx <= 0) continue;
     const key = line.slice(0, idx).trim();
     const val = line.slice(idx + 1).trim();
-    if (key) meta[key] = parseYamlValue(val);
+    if (key) meta[key] = parseYamlValue(val, key);
   }
   return { meta, body: text.slice(m[0].length) };
 }
@@ -198,8 +286,8 @@ function rewriteImagesForDisk(body, relDir) {
 
 function rewriteImagesForEditor(body) {
   return String(body || '')
-    .replace(/(?:\.\.\/)*附件\/([a-zA-Z0-9._-]+)/g, '/note-img/$1')
-    .replace(/(?:\.\.\/)*note_images\/([a-zA-Z0-9._-]+)/g, '/note-img/$1');
+    .replace(/(^|["'(\s])(?:\.\.\/)*附件\/([a-zA-Z0-9._-]+)/g, '$1/note-img/$2')
+    .replace(/(^|["'(\s])(?:\.\.\/)*note_images\/([a-zA-Z0-9._-]+)/g, '$1/note-img/$2');
 }
 
 function safeCopyDir(src, dst) {
@@ -210,6 +298,37 @@ function safeCopyDir(src, dst) {
     const d = path.join(dst, entry.name);
     if (entry.isDirectory()) safeCopyDir(s, d);
     else if (entry.isFile() && !fs.existsSync(d)) fs.copyFileSync(s, d);
+  }
+}
+
+function moveDirContentsSafely(srcDir, dstDir) {
+  if (!fs.existsSync(srcDir) || sameInode(srcDir, dstDir)) return;
+  fs.mkdirSync(dstDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    const s = path.join(srcDir, entry.name);
+    let d = path.join(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      if (!fs.existsSync(d)) {
+        fs.renameSync(s, d);
+      } else {
+        moveDirContentsSafely(s, d);
+        try {
+          fs.rmdirSync(s);
+        } catch {
+          // leave non-empty dir intact rather than destroying files
+        }
+      }
+    } else if (entry.isFile()) {
+      if (fs.existsSync(d)) {
+        const ext = path.extname(entry.name);
+        const base = path.basename(entry.name, ext);
+        let c = 2;
+        while (fs.existsSync(d)) {
+          d = path.join(dstDir, `${base} (${c++})${ext}`);
+        }
+      }
+      fs.renameSync(s, d);
+    }
   }
 }
 
@@ -291,21 +410,35 @@ class VaultStore {
   migrateSplitSettings() {
     if (!fs.existsSync(this.settingsFile)) return;
     const raw = this.readJsonSafe(this.settingsFile);
-    let hasLegacyLocal = false;
+    let needsRewrite = false;
     const extractedLocal = {};
     const pureSynced = {};
     for (const [k, v] of Object.entries(raw)) {
       if (LOCAL_UI_KEYS.has(k)) {
-        hasLegacyLocal = true;
+        needsRewrite = true;
         extractedLocal[k] = v;
+      } else if (k === 'ai' && v && typeof v === 'object' && v.apiKey) {
+        // Keep AI API key strictly in per-device local-ui.json (never synced to cloud)
+        needsRewrite = true;
+        extractedLocal.aiApiKey = String(v.apiKey);
+        const { apiKey: _omit, ...restAi } = v;
+        pureSynced.ai = restAi;
       } else {
         pureSynced[k] = v;
       }
     }
-    if (!hasLegacyLocal) return;
+    if (!needsRewrite) return;
     const curLocal = this.readJsonSafe(this.localUiFile);
     const nextLocal = { ...DEFAULT_LOCAL_UI, ...extractedLocal, ...curLocal };
+    if (extractedLocal.aiApiKey && !curLocal.aiApiKey) {
+      nextLocal.aiApiKey = extractedLocal.aiApiKey;
+    }
     atomicWriteFile(this.localUiFile, JSON.stringify(nextLocal, null, 2));
+    try {
+      fs.chmodSync(this.localUiFile, 0o600);
+    } catch {
+      // ignore on windows
+    }
     atomicWriteFile(this.settingsFile, JSON.stringify(pureSynced, null, 2));
   }
 
@@ -318,15 +451,24 @@ class VaultStore {
       if (LOCAL_UI_KEYS.has(k)) fallbackLocal[k] = v;
       else synced[k] = v;
     }
+    const { aiApiKey: localAiApiKey, ...cleanLocal } = rawLocal;
+    const syncedAi = synced.ai && typeof synced.ai === 'object' ? synced.ai : {};
+    const apiKey =
+      typeof localAiApiKey === 'string' && localAiApiKey
+        ? localAiApiKey
+        : typeof syncedAi.apiKey === 'string'
+          ? syncedAi.apiKey
+          : '';
     return {
       ...DEFAULT_SYNCED_SETTINGS,
       ...synced,
       ...DEFAULT_LOCAL_UI,
       ...fallbackLocal,
-      ...rawLocal,
+      ...cleanLocal,
       ai: {
         ...DEFAULT_SYNCED_SETTINGS.ai,
-        ...(synced.ai && typeof synced.ai === 'object' ? synced.ai : {}),
+        ...syncedAi,
+        apiKey,
       },
     };
   }
@@ -343,6 +485,16 @@ class VaultStore {
       if (LOCAL_UI_KEYS.has(k)) {
         localPatch[k] = v;
         hasLocal = true;
+      } else if (k === 'ai' && v && typeof v === 'object') {
+        const { apiKey, ...restAi } = v;
+        if (apiKey !== undefined) {
+          localPatch.aiApiKey = String(apiKey || '');
+          hasLocal = true;
+        }
+        if (Object.keys(restAi).length > 0) {
+          syncedPatch.ai = restAi;
+          hasSynced = true;
+        }
       } else {
         syncedPatch[k] = v;
         hasSynced = true;
@@ -355,11 +507,12 @@ class VaultStore {
         if (!LOCAL_UI_KEYS.has(k)) existingSynced[k] = v;
       }
       const nextSynced = { ...DEFAULT_SYNCED_SETTINGS, ...existingSynced, ...syncedPatch };
-      if (syncedPatch.ai && typeof syncedPatch.ai === 'object') {
-        nextSynced.ai = { ...cur.ai, ...syncedPatch.ai };
-      } else {
-        nextSynced.ai = cur.ai;
-      }
+      const mergedAi =
+        syncedPatch.ai && typeof syncedPatch.ai === 'object'
+          ? { ...cur.ai, ...syncedPatch.ai }
+          : { ...cur.ai };
+      delete mergedAi.apiKey;
+      nextSynced.ai = mergedAi;
       atomicWriteFile(this.settingsFile, JSON.stringify(nextSynced, null, 2));
     }
 
@@ -367,6 +520,11 @@ class VaultStore {
       const existingLocal = { ...DEFAULT_LOCAL_UI, ...this.readJsonSafe(this.localUiFile) };
       const nextLocal = { ...existingLocal, ...localPatch };
       atomicWriteFile(this.localUiFile, JSON.stringify(nextLocal, null, 2));
+      try {
+        fs.chmodSync(this.localUiFile, 0o600);
+      } catch {
+        // ignore on windows
+      }
     }
 
     return this.getSettings();
@@ -418,13 +576,14 @@ class VaultStore {
       }
       for (const ent of entries) {
         if (!ent.isDirectory()) continue;
-        if (SKIP_DIRS.has(ent.name) || ent.name.startsWith('.')) continue;
-        const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+        const normName = ent.name.normalize('NFC');
+        if (SKIP_DIRS.has(normName) || normName.startsWith('.')) continue;
+        const rel = relPrefix ? `${relPrefix}/${normName}` : normName;
         let existing = valid.find((f) => pathMap.get(f.folder_id) === rel);
         if (!existing) {
           existing = {
             folder_id: genId('fld'),
-            name: ent.name,
+            name: normName,
             parent_id: parentId,
             sort_order: valid.filter((f) => (f.parent_id || '') === parentId).length,
             created_at: nowIso(),
@@ -457,8 +616,10 @@ class VaultStore {
       const f = byId.get(fid);
       if (!f) return '';
       seen.add(fid);
+      const seg = sanitizeFileName(f.name, '未命名分组');
+      if (seg.startsWith('.') || SKIP_DIRS.has(seg)) return '';
       const parentPath = f.parent_id ? resolve(f.parent_id, seen) : '';
-      const full = parentPath ? `${parentPath}/${f.name}` : f.name;
+      const full = parentPath ? `${parentPath}/${seg}` : seg;
       cache.set(fid, full);
       return full;
     };
@@ -482,7 +643,7 @@ class VaultStore {
   }
 
   saveFolder({ folder_id, name, parent_id = '', sort_order }) {
-    const cleanName = sanitizeFileName(name, '新建分组');
+    const cleanName = sanitizeFolderName(name, '新建分组');
     const folders = this.readFoldersMeta();
     const fid = folder_id || genId('fld');
     const pid = parent_id || '';
@@ -504,7 +665,10 @@ class VaultStore {
     folders.push(next);
     const pathMap = this.buildFolderPathMap(folders);
     const relDir = pathMap.get(fid);
-    if (relDir) fs.mkdirSync(path.join(this.dataDir, relDir), { recursive: true });
+    if (relDir) {
+      const absDir = assertInsideDir(this.dataDir, path.join(this.dataDir, relDir), '分组路径');
+      fs.mkdirSync(absDir, { recursive: true });
+    }
     this.writeFoldersMeta(folders);
     return next;
   }
@@ -516,7 +680,7 @@ class VaultStore {
     const oldMap = this.buildFolderPathMap(folders);
     const oldRel = oldMap.get(folderId) || '';
     const cur = folders[idx];
-    const nextName = name !== undefined ? sanitizeFileName(name, cur.name) : cur.name;
+    const nextName = name !== undefined ? sanitizeFolderName(name, cur.name) : cur.name;
     const nextParent = parent_id !== undefined ? parent_id || '' : cur.parent_id || '';
     if (this.wouldCreateFolderCycle(folderId, nextParent)) {
       throw new Error('不能把分组移动到自身或子分组下面');
@@ -526,15 +690,25 @@ class VaultStore {
     const newRel = newMap.get(folderId) || '';
 
     if (oldRel && newRel && oldRel !== newRel) {
-      const srcAbs = path.join(this.dataDir, oldRel);
-      const dstAbs = path.join(this.dataDir, newRel);
+      const srcAbs = assertInsideDir(this.dataDir, path.join(this.dataDir, oldRel), '源分组路径');
+      const dstAbs = assertInsideDir(this.dataDir, path.join(this.dataDir, newRel), '目标分组路径');
       if (fs.existsSync(srcAbs)) {
         fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
-        if (!fs.existsSync(dstAbs)) {
+        if (sameInode(srcAbs, dstAbs)) {
+          // Case-only rename on case-insensitive APFS/NTFS: two-step rename via temporary sibling
+          const tmpAbs = path.join(path.dirname(dstAbs), `.sapphire-rename-${process.pid}-${Date.now()}`);
+          fs.renameSync(srcAbs, tmpAbs);
+          fs.renameSync(tmpAbs, dstAbs);
+        } else if (!fs.existsSync(dstAbs)) {
           fs.renameSync(srcAbs, dstAbs);
         } else {
-          safeCopyDir(srcAbs, dstAbs);
-          fs.rmSync(srcAbs, { recursive: true, force: true });
+          // Distinct colliding folder: move every file with disambiguation, never silently drop or rm -rf
+          moveDirContentsSafely(srcAbs, dstAbs);
+          try {
+            fs.rmdirSync(srcAbs);
+          } catch {
+            // keep srcAbs if anything could not be moved
+          }
         }
       }
       // Rewrite relative image paths for any .md inside moved folder if nesting depth changed
@@ -550,8 +724,8 @@ class VaultStore {
     for (const ent of fs.readdirSync(absDir, { withFileTypes: true })) {
       const p = path.join(absDir, ent.name);
       if (ent.isDirectory()) {
-        this._rewriteDepthForFolderTree(p, `${relDir}/${ent.name}`);
-      } else if (ent.isFile() && ent.name.endsWith('.md')) {
+        this._rewriteDepthForFolderTree(p, `${relDir}/${ent.name.normalize('NFC')}`);
+      } else if (ent.isFile() && ent.name.toLowerCase().endsWith('.md')) {
         const raw = fs.readFileSync(p, 'utf8');
         const { meta, body } = parseFrontmatter(raw);
         const normalized = rewriteImagesForEditor(body);
@@ -568,22 +742,28 @@ class VaultStore {
     const folders = this.readFoldersMeta();
     const orderSet = new Map();
     (orderedFolderIds || []).forEach((id, i) => orderSet.set(id, i));
-    const oldMap = this.buildFolderPathMap(folders);
 
     for (const f of folders) {
       if (orderSet.has(f.folder_id)) {
         if ((f.parent_id || '') !== pid && !this.wouldCreateFolderCycle(f.folder_id, pid)) {
+          const oldMap = this.buildFolderPathMap(folders);
           const oldRel = oldMap.get(f.folder_id);
+          const prevParent = f.parent_id;
           f.parent_id = pid;
           const newMap = this.buildFolderPathMap(folders);
           const newRel = newMap.get(f.folder_id);
           if (oldRel && newRel && oldRel !== newRel) {
-            const srcAbs = path.join(this.dataDir, oldRel);
-            const dstAbs = path.join(this.dataDir, newRel);
-            if (fs.existsSync(srcAbs) && !fs.existsSync(dstAbs)) {
-              fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
-              fs.renameSync(srcAbs, dstAbs);
-              this._rewriteDepthForFolderTree(dstAbs, newRel);
+            const srcAbs = assertInsideDir(this.dataDir, path.join(this.dataDir, oldRel), '源分组路径');
+            const dstAbs = assertInsideDir(this.dataDir, path.join(this.dataDir, newRel), '目标分组路径');
+            if (fs.existsSync(srcAbs)) {
+              if (!fs.existsSync(dstAbs)) {
+                fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+                fs.renameSync(srcAbs, dstAbs);
+                this._rewriteDepthForFolderTree(dstAbs, newRel);
+              } else {
+                // Roll back parent_id if destination directory already exists
+                f.parent_id = prevParent;
+              }
             }
           }
         }
@@ -602,8 +782,12 @@ class VaultStore {
     const parentId = target.parent_id || '';
     const targetRel = pathMap.get(folderId) || '';
     const parentRel = parentId ? pathMap.get(parentId) || '' : '';
-    const targetAbs = path.join(this.dataDir, targetRel);
-    const parentAbs = parentRel ? path.join(this.dataDir, parentRel) : this.dataDir;
+    const targetAbs = targetRel
+      ? assertInsideDir(this.dataDir, path.join(this.dataDir, targetRel), '待删分组路径')
+      : '';
+    const parentAbs = parentRel
+      ? assertInsideDir(this.dataDir, path.join(this.dataDir, parentRel), '父分组路径')
+      : this.dataDir;
 
     let movedFolders = 0;
     let movedNotes = 0;
@@ -616,36 +800,53 @@ class VaultStore {
       }
     }
 
-    // Move direct notes and child dirs on disk into parentAbs
-    if (targetRel && fs.existsSync(targetAbs)) {
+    // Move ALL files and child dirs on disk into parentAbs (never silently destroy colliding dirs or non-.md files)
+    if (targetRel && targetAbs && fs.existsSync(targetAbs)) {
       fs.mkdirSync(parentAbs, { recursive: true });
       for (const ent of fs.readdirSync(targetAbs, { withFileTypes: true })) {
         const src = path.join(targetAbs, ent.name);
         let dst = path.join(parentAbs, ent.name);
-        if (fs.existsSync(dst) && ent.isFile()) {
-          const ext = path.extname(ent.name);
-          const base = path.basename(ent.name, ext);
-          let c = 2;
-          while (fs.existsSync(dst)) {
-            dst = path.join(parentAbs, `${base} (${c++})${ext}`);
+        if (ent.isFile()) {
+          if (fs.existsSync(dst)) {
+            const ext = path.extname(ent.name);
+            const base = path.basename(ent.name, ext);
+            let c = 2;
+            while (fs.existsSync(dst)) {
+              dst = path.join(parentAbs, `${base} (${c++})${ext}`);
+            }
+          }
+          if (ent.name.toLowerCase().endsWith('.md')) {
+            const raw = fs.readFileSync(src, 'utf8');
+            const { meta, body } = parseFrontmatter(raw);
+            const nextBody = rewriteImagesForDisk(rewriteImagesForEditor(body), parentRel);
+            atomicWriteFile(dst, serializeFrontmatter(meta) + nextBody);
+            fs.unlinkSync(src);
+            movedNotes++;
+          } else {
+            fs.renameSync(src, dst);
+          }
+        } else if (ent.isDirectory()) {
+          const childRel = parentRel ? `${parentRel}/${ent.name.normalize('NFC')}` : ent.name.normalize('NFC');
+          if (!fs.existsSync(dst)) {
+            fs.renameSync(src, dst);
+          } else {
+            moveDirContentsSafely(src, dst);
+            try {
+              fs.rmdirSync(src);
+            } catch {
+              // ignore if non-empty
+            }
+          }
+          if (fs.existsSync(dst)) {
+            this._rewriteDepthForFolderTree(dst, childRel);
           }
         }
-        if (ent.isFile() && ent.name.endsWith('.md')) {
-          const raw = fs.readFileSync(src, 'utf8');
-          const { meta, body } = parseFrontmatter(raw);
-          const nextBody = rewriteImagesForDisk(rewriteImagesForEditor(body), parentRel);
-          atomicWriteFile(dst, serializeFrontmatter(meta) + nextBody);
-          fs.unlinkSync(src);
-          movedNotes++;
-        } else if (ent.isDirectory() && !fs.existsSync(dst)) {
-          fs.renameSync(src, dst);
-          this._rewriteDepthForFolderTree(dst, parentRel ? `${parentRel}/${ent.name}` : ent.name);
-        }
       }
+      // Only remove targetAbs if it is now genuinely empty (never force-wipe remaining files)
       try {
-        fs.rmSync(targetAbs, { recursive: true, force: true });
+        fs.rmdirSync(targetAbs);
       } catch {
-        // ignore
+        // leave dir if anything unexpected remained
       }
     }
 
@@ -671,17 +872,18 @@ class VaultStore {
       }
       for (const ent of entries) {
         const abs = path.join(absDir, ent.name);
+        const normName = ent.name.normalize('NFC');
         if (ent.isDirectory()) {
-          if (!isTrash && (SKIP_DIRS.has(ent.name) || ent.name.startsWith('.'))) continue;
-          const nextRel = relDir ? `${relDir}/${ent.name}` : ent.name;
+          if (!isTrash && (SKIP_DIRS.has(normName) || normName.startsWith('.'))) continue;
+          const nextRel = relDir ? `${relDir}/${normName}` : normName;
           walk(abs, nextRel);
-        } else if (ent.isFile() && ent.name.toLowerCase().endsWith('.md') && !ent.name.startsWith('.')) {
+        } else if (ent.isFile() && normName.toLowerCase().endsWith('.md') && !normName.startsWith('.')) {
           results.push({
             absPath: abs,
             relDir,
             folderId: isTrash ? '' : folderIdByRel.get(relDir) || '',
             folderPath: isTrash ? '' : relDir,
-            fileName: ent.name,
+            fileName: normName,
           });
         }
       }
@@ -698,7 +900,7 @@ class VaultStore {
     const { meta, body } = parseFrontmatter(raw);
     const id = meta.id ? String(meta.id) : `md_${crypto.createHash('sha1').update((isTrash ? 'trash:' : '') + entry.relDir + '/' + entry.fileName).digest('hex').slice(0, 12)}`;
     const baseTitle = entry.fileName.replace(/\.md$/i, '');
-    const title = meta.title ? String(meta.title) : baseTitle;
+    const title = meta.title !== undefined && meta.title !== null && String(meta.title) !== '' ? String(meta.title) : baseTitle;
     const isHtmlBody = meta.body_format === 'html' || /^\s*<(p|h[1-6]|div|ul|ol|table|blockquote|pre|img)\b/i.test(body.trim());
     const editorBody = rewriteImagesForEditor(body);
     const plain = isHtmlBody ? stripHtmlToPlain(editorBody) : stripMarkdownToPlain(editorBody);
@@ -714,7 +916,7 @@ class VaultStore {
       title,
       important: Boolean(meta.important),
       pinned: Boolean(meta.pinned),
-      remark: meta.remark ? String(meta.remark) : '',
+      remark: meta.remark !== undefined && meta.remark !== null ? String(meta.remark) : '',
       sort_order: typeof meta.order === 'number' ? meta.order : 0,
       created_at: createdAt,
       updated_at: updatedAt,
@@ -732,17 +934,28 @@ class VaultStore {
     };
   }
 
-  _findNoteFileById(noteId, includeTrash = false) {
-    for (const entry of this._scanMarkdownFiles(false)) {
-      const n = this._readNoteFromDisk(entry, false);
-      if (n.note_id === noteId) return { note: n, isTrash: false };
-    }
-    if (includeTrash) {
+  _findNoteFileById(noteId, includeTrash = false, opts = {}) {
+    const trashOnly = Boolean(opts?.trashOnly);
+    const trashFirst = Boolean(opts?.trashFirst);
+    const searchActive = () => {
+      for (const entry of this._scanMarkdownFiles(false)) {
+        const n = this._readNoteFromDisk(entry, false);
+        if (n.note_id === noteId) return { note: n, isTrash: false };
+      }
+      return null;
+    };
+    const searchTrash = () => {
       for (const entry of this._scanMarkdownFiles(true)) {
         const n = this._readNoteFromDisk(entry, true);
         if (n.note_id === noteId) return { note: n, isTrash: true };
       }
-    }
+      return null;
+    };
+    if (trashOnly) return searchTrash();
+    if (trashFirst) return searchTrash() || searchActive();
+    const active = searchActive();
+    if (active) return active;
+    if (includeTrash) return searchTrash();
     return null;
   }
 
@@ -752,7 +965,8 @@ class VaultStore {
     let n = 2;
     while (
       fs.existsSync(candidate) &&
-      path.resolve(candidate) !== path.resolve(excludeAbsPath || '')
+      path.resolve(candidate) !== path.resolve(excludeAbsPath || '') &&
+      !sameInode(candidate, excludeAbsPath)
     ) {
       candidate = path.join(absDir, `${base} (${n++}).md`);
     }
@@ -881,7 +1095,15 @@ class VaultStore {
     }
 
     const diskBody = rewriteImagesForDisk(bodyContent, relDir);
+    const preservedCustomMeta = {};
+    const managedKeys = new Set(['id', 'title', 'created', 'updated', 'pinned', 'important', 'order', 'remark', 'body_format', 'deleted_at']);
+    if (existing?._meta && typeof existing._meta === 'object') {
+      for (const [k, v] of Object.entries(existing._meta)) {
+        if (!managedKeys.has(k)) preservedCustomMeta[k] = v;
+      }
+    }
     const meta = {
+      ...preservedCustomMeta,
       id,
       title,
       created: createdAt,
@@ -889,15 +1111,33 @@ class VaultStore {
       pinned,
       important,
       order: sortOrder,
-      ...(remark ? { remark } : {}),
+      ...(remark !== '' ? { remark } : {}),
       ...(bodyFormat === 'html' ? { body_format: 'html' } : {}),
       ...(isTrash && existing?.deleted_at ? { deleted_at: existing.deleted_at } : {}),
     };
 
     const nextAbsPath = this._uniqueNotePath(absDir, title, existing?._absPath || '');
+    const isCaseOnlyRename =
+      Boolean(existing?._absPath) &&
+      path.resolve(existing._absPath) !== path.resolve(nextAbsPath) &&
+      sameInode(existing._absPath, nextAbsPath);
+    if (isCaseOnlyRename) {
+      const tmpRename = path.join(
+        path.dirname(nextAbsPath),
+        `.sapphire-note-rename-${process.pid}-${Date.now()}.md`
+      );
+      fs.renameSync(existing._absPath, tmpRename);
+      fs.renameSync(tmpRename, nextAbsPath);
+    }
+
     atomicWriteFile(nextAbsPath, serializeFrontmatter(meta) + diskBody.replace(/^\n+/, ''));
 
-    if (existing?._absPath && path.resolve(existing._absPath) !== path.resolve(nextAbsPath)) {
+    if (
+      existing?._absPath &&
+      !isCaseOnlyRename &&
+      path.resolve(existing._absPath) !== path.resolve(nextAbsPath) &&
+      !sameInode(existing._absPath, nextAbsPath)
+    ) {
       try {
         if (fs.existsSync(existing._absPath)) fs.unlinkSync(existing._absPath);
       } catch {
@@ -910,22 +1150,49 @@ class VaultStore {
 
   reorderNotes(folderId, orderedNoteIds) {
     const targetFolderId = folderId || '';
-    (orderedNoteIds || []).forEach((nid, idx) => {
-      const found = this._findNoteFileById(nid, false);
-      if (!found) return;
-      const cur = found.note;
-      this.saveNote({
-        note_id: nid,
-        folder_id: targetFolderId,
-        sort_order: idx,
-        updated_at: cur.updated_at,
-      });
+    const ids = orderedNoteIds || [];
+    if (ids.length === 0) return { ok: true };
+    const entries = this._scanMarkdownFiles(false);
+    const byId = new Map();
+    for (const entry of entries) {
+      const n = this._readNoteFromDisk(entry, false);
+      byId.set(n.note_id, n);
+    }
+    const folders = this.listFolders();
+    const pathMap = this.buildFolderPathMap(folders);
+    const targetRel = targetFolderId ? pathMap.get(targetFolderId) || '' : '';
+    const targetAbsDir = targetRel
+      ? assertInsideDir(this.dataDir, path.join(this.dataDir, targetRel), '目标分组路径')
+      : this.dataDir;
+    fs.mkdirSync(targetAbsDir, { recursive: true });
+
+    ids.forEach((nid, idx) => {
+      const cur = byId.get(nid);
+      if (!cur) return;
+      const folderChanged = (cur.folder_id || '') !== targetFolderId;
+      if (!folderChanged && cur.sort_order === idx) return;
+      const raw = fs.readFileSync(cur._absPath, 'utf8');
+      const { meta, body } = parseFrontmatter(raw);
+      meta.id = cur.note_id;
+      meta.title = cur.title;
+      meta.order = idx;
+      const nextBody = folderChanged ? rewriteImagesForDisk(rewriteImagesForEditor(body), targetRel) : body;
+      const nextPath = folderChanged ? this._uniqueNotePath(targetAbsDir, cur.title, '') : cur._absPath;
+      atomicWriteFile(nextPath, serializeFrontmatter(meta) + nextBody);
+      if (folderChanged && path.resolve(cur._absPath) !== path.resolve(nextPath) && !sameInode(cur._absPath, nextPath)) {
+        try {
+          if (fs.existsSync(cur._absPath)) fs.unlinkSync(cur._absPath);
+        } catch {
+          // ignore
+        }
+      }
     });
     return { ok: true };
   }
 
   deleteNote(noteId, permanent = false) {
-    const found = this._findNoteFileById(noteId, true);
+    // When permanent delete is requested, search .trash FIRST so a duplicate ID never deletes a live active note
+    const found = this._findNoteFileById(noteId, true, { trashFirst: Boolean(permanent) });
     if (!found) return { ok: false, error: '笔记不存在' };
     if (permanent || found.isTrash) {
       fs.unlinkSync(found.note._absPath);
@@ -958,23 +1225,25 @@ class VaultStore {
   }
 
   restoreNote(noteId) {
-    const found = this._findNoteFileById(noteId, true);
+    const found = this._findNoteFileById(noteId, true, { trashOnly: true });
     if (!found || !found.isTrash) throw new Error('回收站中未找到该笔记');
     const raw = fs.readFileSync(found.note._absPath, 'utf8');
     const { meta, body } = parseFrontmatter(raw);
     delete meta.deleted_at;
-    const origFolder = meta.folder ? String(meta.folder) : '';
+    const origFolder = meta.folder ? String(meta.folder).normalize('NFC') : '';
     const folders = this.listFolders();
     const pathMap = this.buildFolderPathMap(folders);
     let targetRel = '';
     for (const rel of pathMap.values()) {
-      if (rel === origFolder) {
+      if (rel.normalize('NFC') === origFolder) {
         targetRel = rel;
         break;
       }
     }
     delete meta.folder;
-    const absDir = targetRel ? path.join(this.dataDir, targetRel) : this.dataDir;
+    const absDir = targetRel
+      ? assertInsideDir(this.dataDir, path.join(this.dataDir, targetRel), '恢复目标分组路径')
+      : this.dataDir;
     fs.mkdirSync(absDir, { recursive: true });
     const nextBody = rewriteImagesForDisk(rewriteImagesForEditor(body), targetRel);
     const dst = this._uniqueNotePath(absDir, String(meta.title || found.note.title), '');
@@ -988,12 +1257,22 @@ class VaultStore {
     if (!buffer || !buffer.length) throw new Error('图片数据为空');
     const rawExt = path.extname(originalName || '').toLowerCase();
     const ext = ALLOWED_IMAGE_EXT.has(rawExt) ? rawExt : '.png';
-    const fileName = fixedFileName || `img_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
-    const filePath = path.join(this.attachDir, fileName);
+    let fileName;
+    if (fixedFileName) {
+      if (!isSafeAssetName(fixedFileName)) {
+        const err = new Error('非法图片文件名');
+        err.status = 400;
+        throw err;
+      }
+      fileName = fixedFileName;
+    } else {
+      fileName = `img_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
+    }
+    const filePath = assertInsideDir(this.attachDir, path.join(this.attachDir, fileName), '图片路径');
     fs.writeFileSync(filePath, buffer);
     return {
       file_name: fileName,
-      mime: MIME_MAP[ext] || mime || 'image/png',
+      mime: detectMimeFromFile(filePath, MIME_MAP[ext] || mime || 'image/png'),
       byte_size: buffer.length,
       url: `/note-img/${fileName}`,
       owner_id: ownerId,
@@ -1002,7 +1281,7 @@ class VaultStore {
 
   getImagePath(fileName) {
     const clean = path.basename(String(fileName || ''));
-    if (!clean || clean === '.' || clean === '..') return null;
+    if (!isSafeAssetName(clean)) return null;
     const ext = path.extname(clean).toLowerCase();
     if (!ALLOWED_IMAGE_EXT.has(ext)) return null;
     const candidates = [
@@ -1011,16 +1290,17 @@ class VaultStore {
     ];
     for (const fp of candidates) {
       if (fs.existsSync(fp) && fs.statSync(fp).isFile()) {
-        return { filePath: fp, ext, mime: MIME_MAP[ext] || 'application/octet-stream' };
+        const fallbackMime = MIME_MAP[ext] || 'application/octet-stream';
+        return { filePath: fp, ext, mime: detectMimeFromFile(fp, fallbackMime) };
       }
     }
     return null;
   }
 
   getDrawing(drawingId) {
-    const clean = path.basename(String(drawingId || ''));
-    if (!clean) return null;
-    const jsonPath = path.join(this.drawingsDir, `${clean}.json`);
+    const clean = String(drawingId || '');
+    if (!isSafeAssetName(clean)) return null;
+    const jsonPath = assertInsideDir(this.drawingsDir, path.join(this.drawingsDir, `${clean}.json`), '绘图路径');
     if (!fs.existsSync(jsonPath)) return null;
     try {
       return JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
@@ -1055,9 +1335,22 @@ class VaultStore {
       throw new Error('导出的绘图 PNG 数据无效或为空，已阻止覆盖原图');
     }
 
-    const id = drawing_id || `drw_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const id = drawing_id
+      ? String(drawing_id).trim()
+      : `drw_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    if (!isSafeAssetName(id)) {
+      const err = new Error('非法的绘图 ID');
+      err.status = 400;
+      throw err;
+    }
     const existing = this.getDrawing(id);
-    const pngFileName = existing?.png_file_name || `${id}.png`;
+    const rawExistingPng = existing?.png_file_name && isSafeAssetName(existing.png_file_name)
+      ? existing.png_file_name
+      : `${id}.png`;
+    // Always store rasterized drawing bytes with .png extension (never overwrite .svg with PNG bytes)
+    const pngFileName = rawExistingPng.toLowerCase().endsWith('.png')
+      ? rawExistingPng
+      : `${rawExistingPng.replace(/\.[^.]+$/, '')}.png`;
     this.saveImageBuffer({
       buffer,
       originalName: pngFileName,
@@ -1070,7 +1363,7 @@ class VaultStore {
       drawing_id: id,
       note_id,
       png_file_name: pngFileName,
-      base_image_file_name: base_image_file_name || '',
+      base_image_file_name: isSafeAssetName(base_image_file_name) ? base_image_file_name : '',
       board_mode: board_mode || 'whiteboard',
       canvas_width: Number(canvas_width) || 1200,
       canvas_height: Number(canvas_height) || 720,
@@ -1078,7 +1371,8 @@ class VaultStore {
       version: (existing?.version || 0) + 1,
       updated_at: nowIso(),
     };
-    atomicWriteFile(path.join(this.drawingsDir, `${id}.json`), JSON.stringify(record, null, 2));
+    const jsonPath = assertInsideDir(this.drawingsDir, path.join(this.drawingsDir, `${id}.json`), '绘图记录路径');
+    atomicWriteFile(jsonPath, JSON.stringify(record, null, 2));
     return {
       drawing_id: id,
       png_file_name: pngFileName,

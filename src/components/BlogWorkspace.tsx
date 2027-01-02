@@ -100,6 +100,28 @@ function plainToHtml(text: string): string {
   return paras.map((p) => `<p>${p.replace(/\n/g, '<br>')}</p>`).join('\n');
 }
 
+function sanitizeBlogHtml(rawHtml: string): string {
+  if (!rawHtml) return '';
+  const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
+  doc
+    .querySelectorAll('script, style, iframe, object, embed, form, input, button, textarea, select, base, meta, link')
+    .forEach((el) => el.remove());
+  doc.body.querySelectorAll('*').forEach((el) => {
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase();
+      const val = attr.value.trim();
+      if (name.startsWith('on') || name === 'srcdoc') {
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      if ((name === 'href' || name === 'src' || name === 'xlink:href') && /^(javascript|vbscript|data:text\/html)/i.test(val.replace(/\s+/g, ''))) {
+        el.removeAttribute(attr.name);
+      }
+    }
+  });
+  return doc.body.innerHTML;
+}
+
 // Module-level session cache so switching Notebook <-> Blog is instant (zero repeated re-fetching)
 const blogMemoryCache: {
   siteUrl: string;
@@ -326,8 +348,36 @@ export const BlogWorkspace: React.FC<Props> = ({
     };
   }, [switcherOpen]);
 
+  const hasUnsavedChanges = useCallback(() => {
+    if (activeView.kind === 'post' && dirty) return true;
+    if (activeView.kind === 'shuoshuo' && (ssText.trim().length > 0 || ssImages.length > 0 || ssEditId !== null)) {
+      return true;
+    }
+    return false;
+  }, [activeView.kind, dirty, ssEditId, ssImages.length, ssText]);
+
+  const confirmDiscardIfDirty = useCallback(
+    (actionDesc = '切换页面') => {
+      if (!hasUnsavedChanges()) return true;
+      return window.confirm(`当前有尚未保存到博客的修改，确定放弃并${actionDesc}吗？`);
+    },
+    [hasUnsavedChanges]
+  );
+
+  useEffect(() => {
+    if (!hasUnsavedChanges()) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [hasUnsavedChanges]);
+
   const openPost = useCallback(
     (p: BlogPost) => {
+      if (activeView.kind === 'post' && activeView.id === p.id) return;
+      if (!confirmDiscardIfDirty('打开其他文章')) return;
       setActiveView({ kind: 'post', id: p.id });
       setTitle(p.title);
       setStatus(p.status === 'publish' ? 'publish' : 'draft');
@@ -338,10 +388,11 @@ export const BlogWorkspace: React.FC<Props> = ({
       loadingContentRef.current = false;
       setDirty(false);
     },
-    [editor]
+    [activeView, confirmDiscardIfDirty, editor]
   );
 
   const startNewPost = useCallback(() => {
+    if (!confirmDiscardIfDirty('新建文章')) return;
     setActiveView({ kind: 'post', id: 'new' });
     setTitle('');
     setStatus('draft');
@@ -351,27 +402,31 @@ export const BlogWorkspace: React.FC<Props> = ({
     editor?.commands.setContent('');
     loadingContentRef.current = false;
     setDirty(false);
-  }, [editor]);
+  }, [confirmDiscardIfDirty, editor]);
 
-  const openShuoshuoFeed = useCallback((editTarget?: BlogPost) => {
-    setActiveView({ kind: 'shuoshuo' });
-    if (editTarget) {
-      setSsEditId(editTarget.id);
-      const imgs: { url: string; name: string }[] = [];
-      const imgRe = /<img[^>]+src=["']([^"']+)["'][^>]*>/gi;
-      let m: RegExpExecArray | null;
-      while ((m = imgRe.exec(editTarget.content || '')) !== null) {
-        imgs.push({ url: m[1], name: 'image' });
+  const openShuoshuoFeed = useCallback(
+    (editTarget?: BlogPost) => {
+      if (activeView.kind === 'post' && !confirmDiscardIfDirty('切换到说说')) return;
+      setActiveView({ kind: 'shuoshuo' });
+      if (editTarget) {
+        setSsEditId(editTarget.id);
+        const imgs: { url: string; name: string }[] = [];
+        const imgRe = /<img[^>]+src=["']([^"']+)["'][^>]*>/gi;
+        let m: RegExpExecArray | null;
+        while ((m = imgRe.exec(editTarget.content || '')) !== null) {
+          imgs.push({ url: m[1], name: 'image' });
+        }
+        setSsImages(imgs);
+        setSsText(htmlToPlainLines(editTarget.content || ''));
+      } else {
+        setSsEditId(null);
+        setSsText('');
+        setSsImages([]);
       }
-      setSsImages(imgs);
-      setSsText(htmlToPlainLines(editTarget.content || ''));
-    } else {
-      setSsEditId(null);
-      setSsText('');
-      setSsImages([]);
-    }
-    window.setTimeout(() => ssTextareaRef.current?.focus(), 60);
-  }, []);
+      window.setTimeout(() => ssTextareaRef.current?.focus(), 60);
+    },
+    [activeView.kind, confirmDiscardIfDirty]
+  );
 
   const handleSavePost = useCallback(
     async (targetStatus?: 'draft' | 'publish') => {
@@ -422,6 +477,21 @@ export const BlogWorkspace: React.FC<Props> = ({
     },
     [activeView, blogConfig.siteUrl, editor, onToast, selectedCats, status, title]
   );
+
+  // Cmd+S / Ctrl+S quick save in blog post editor
+  useEffect(() => {
+    if (activeView.kind !== 'post') return;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        if (!saving && (dirty || activeView.id === 'new')) {
+          void handleSavePost(activeView.id === 'new' ? 'draft' : status);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [activeView, dirty, handleSavePost, saving, status]);
 
   const requestDeletePost = useCallback(() => {
     if (activeView.kind !== 'post' || activeView.id === 'new') return;
@@ -806,6 +876,7 @@ export const BlogWorkspace: React.FC<Props> = ({
                   type="button"
                   className="vault-sw-item"
                   onClick={() => {
+                    if (!confirmDiscardIfDirty('切换笔记本')) return;
                     setSwitcherOpen(false);
                     onSwitchToVault(v.path);
                   }}
@@ -832,6 +903,7 @@ export const BlogWorkspace: React.FC<Props> = ({
                     e.preventDefault();
                     const nm = newVaultName.trim();
                     if (!nm) return;
+                    if (!confirmDiscardIfDirty('新建笔记本')) return;
                     setSwitcherOpen(false);
                     setNewVaultOpen(false);
                     setNewVaultName('');
@@ -1063,7 +1135,7 @@ export const BlogWorkspace: React.FC<Props> = ({
                       {item.title && <div className="ss-card-title">{item.title}</div>}
                       <div
                         className="ss-card-body"
-                        dangerouslySetInnerHTML={{ __html: item.content || '' }}
+                        dangerouslySetInnerHTML={{ __html: sanitizeBlogHtml(item.content || '') }}
                       />
                     </article>
                   ))}
